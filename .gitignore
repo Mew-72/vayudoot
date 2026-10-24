@@ -30,6 +30,13 @@ out/
 # Generated flight-survey sessions
 session_*/
 
+# Offline satellite tile cache (downloaded per field, never committed) and user presets
+tiles/
+presets_user/
+
+# Leaflet tarball if placed manually for vendoring
+third_party/*.tgz
+
 # Application and tool caches
 .cache/
 .cache-*/

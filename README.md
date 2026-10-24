@@ -20,7 +20,7 @@ while the Pi takes a photo every few metres, finds people (YOLO), geotags them a
 ## Raspberry Pi quick start
 ```bash
 python3 -m venv --system-site-packages ~/rs-env && source ~/rs-env/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-companion.txt
 
 python make_mission.py demo_config.json --home LAT,LON      # check out/preview.geojson on geojson.io
 python main_demo.py --dry-run --master /dev/serial0         # hand-carry test, never arms

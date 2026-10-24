@@ -1,0 +1,4 @@
+# Development and tests (GCS runtime + pytest; opencv because companion tests import vision.py)
+-r requirements.txt
+pytest==8.3.5
+opencv-python==5.0.0.93

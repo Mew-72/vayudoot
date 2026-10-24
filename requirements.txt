@@ -1,7 +1,7 @@
-# Raspberry Pi OS: install opencv and picamera2 from apt (python3-opencv) and use a venv with --system-site-packages
-pymavlink
-shapely
-numpy
-flask
-ultralytics      # detector (pulls in torch; big download). Needed only if you want live detection
-ncnn             # fast CPU inference for the exported model on the Pi
+# RescueSwarm GCS laptop (python -m gcs). Pinned; no torch/opencv on the GCS.
+# Companion computer (Pi / Jetson): use requirements-companion.txt instead.
+pymavlink==2.4.50
+shapely==2.2.0
+numpy==2.4.6
+Flask==3.1.3
+Werkzeug==3.1.9
