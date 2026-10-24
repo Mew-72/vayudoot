@@ -1,0 +1,25 @@
+{
+  "gcs": {"host": "127.0.0.1", "port": 8000, "sysid": 255, "compid": 190, "session_root": ".",
+          "link_stale_s": 3.0},
+  "tiles": {"dir": "tiles", "default_source": "eox_s2cloudless_2020",
+            "sources": {
+              "eox_s2cloudless_2020": {
+                "url": "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/{z}/{y}/{x}.jpg",
+                "ext": "jpg", "max_zoom": 16,
+                "attribution": "Sentinel-2 cloudless 2020 by EOX IT Services GmbH (modified Copernicus Sentinel data 2020), CC BY-NC-SA 4.0"},
+              "custom": {"url": "", "ext": "png", "max_zoom": 20, "attribution": "set me"}}},
+  "camera": {"hfov_deg": 80.0, "width": 1920, "height": 1080},
+  "drones": [
+    {"id": "scout", "name": "Scout", "role": "scout", "connection": "udpin:127.0.0.1:14551", "baud": 57600, "sysid": 1,
+     "color": "#00c853", "companion_compid": 191,
+     "video_url": null, "detection_url": null},
+    {"id": "deliveryA", "name": "Delivery A", "role": "delivery", "connection": "udpin:127.0.0.1:14552", "baud": 57600, "sysid": 2,
+     "color": "#2979ff", "kit_capacity": 5, "battery_cells": 4,
+     "servo": {"channel": 9, "hold_pwm": 1100, "release_pwm": 1900, "kit_channels": null},
+     "video_url": null, "detection_url": null},
+    {"id": "deliveryB", "name": "Delivery B", "role": "delivery", "connection": "udpin:127.0.0.1:14553", "baud": 57600, "sysid": 3,
+     "color": "#ff6d00", "kit_capacity": 5, "battery_cells": 4,
+     "servo": {"channel": 9, "hold_pwm": 1100, "release_pwm": 1900, "kit_channels": null},
+     "video_url": null, "detection_url": null}
+  ]
+}
