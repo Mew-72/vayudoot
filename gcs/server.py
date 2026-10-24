@@ -4,11 +4,13 @@ Binds to 127.0.0.1 by default. There is NO authentication: anyone who can reach 
 operator controls, so only bind to another address on the team's own isolated network.
 
 G1 routes: /, /static/<path>, /api/health, /api/state, /tiles/<z>/<x>/<y>, /api/tiles/info.
-Every /api/* response is Cache-Control: no-store. POST routes (G2+) use @require_post_guard.
+G2 routes: GET/POST /api/settings, POST /api/settings/preset/load|save, POST /api/mission/load.
+Every /api/* response is Cache-Control: no-store. POST routes use @require_post_guard.
 """
 from __future__ import annotations
 
 import functools
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,8 @@ from gcs.tiles import find_tile, grid_png, tile_info, valid_tile
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 LOOPBACK = {"127.0.0.1", "localhost", "[::1]"}
 MAX_CONTENT_LENGTH = 6 * 1024 * 1024          # review fix #15: multipart mission file <= 5 MB + headroom
+MAX_MISSION_FILE = 5 * 1024 * 1024
+MAX_JSON_BODY = 65536
 TILE_MAX_AGE_S = 86400
 
 
@@ -105,4 +109,94 @@ def create_app(ctx: AppContext) -> Flask:
     def tiles_info():
         return jsonify(tile_info(tiles_dir))
 
+    # ------------------------------------------------------------------ G2: settings and mission file
+    @app.get("/api/settings")
+    def settings_get():
+        store = ctx.store
+        if store is None:
+            return _err(503, "UNAVAILABLE", "settings store not configured")
+        return jsonify({"schema": [s.to_dict() for s in store.schema.values()], "values": store.current(),
+                        "validation": store.report().to_dict(), "locked": store.locked,
+                        "presets": store.list_presets()})
+
+    @app.post("/api/settings")
+    @require_post_guard
+    def settings_post():
+        body, bad = _json_body({"values"})
+        if bad:
+            return bad
+        if not isinstance(body["values"], dict):
+            return _err(400, "BAD_REQUEST", "'values' must be an object")
+        return _op_response(ctx.orchestrator.update_settings(body["values"]))
+
+    @app.post("/api/settings/preset/load")
+    @require_post_guard
+    def preset_load():
+        body, bad = _json_body({"name"})
+        if bad:
+            return bad
+        if not isinstance(body["name"], str):
+            return _err(400, "BAD_REQUEST", "'name' must be a string")
+        return _op_response(ctx.orchestrator.load_preset(body["name"]))
+
+    @app.post("/api/settings/preset/save")
+    @require_post_guard
+    def preset_save():
+        body, bad = _json_body({"name"})
+        if bad:
+            return bad
+        if not isinstance(body["name"], str):
+            return _err(400, "BAD_REQUEST", "'name' must be a string")
+        return _op_response(ctx.orchestrator.save_preset(body["name"]))
+
+    @app.post("/api/mission/load")
+    @require_post_guard
+    def mission_load():
+        f = request.files.get("file")
+        if f is None or not f.filename:
+            return _err(400, "NO_FILE", "multipart field 'file' is required")
+        data = f.stream.read(MAX_MISSION_FILE + 1)
+        if len(data) > MAX_MISSION_FILE:
+            return _err(400, "FILE_TOO_LARGE", f"mission file larger than {MAX_MISSION_FILE // 2**20} MB")
+        return _op_response(ctx.orchestrator.load_mission(f.filename, data))
+
     return app
+
+
+def _err(status: int, code: str, detail: str):
+    return jsonify({"error": code, "detail": detail}), status
+
+
+def _json_body(keys: set[str]):
+    """Parse a small JSON object body with exactly `keys` (review fix #15). Returns (body, None) or (None, resp)."""
+    n = request.content_length
+    if n is not None and n > MAX_JSON_BODY:
+        return None, _err(413, "BODY_TOO_LARGE", f"JSON body larger than {MAX_JSON_BODY} bytes")
+    if request.mimetype != "application/json":
+        return None, _err(400, "BAD_CONTENT_TYPE", "Content-Type must be application/json")
+    raw = request.get_data(cache=False)
+    if len(raw) > MAX_JSON_BODY:
+        return None, _err(413, "BODY_TOO_LARGE", f"JSON body larger than {MAX_JSON_BODY} bytes")
+    try:
+        body = json.loads(raw or b"null")
+    except ValueError:
+        return None, _err(400, "BAD_JSON", "body is not valid JSON")
+    if not isinstance(body, dict):
+        return None, _err(400, "BAD_REQUEST", "body must be a JSON object")
+    unknown = sorted(set(body) - keys)
+    missing = sorted(keys - set(body))
+    if unknown or missing:
+        detail = "; ".join(x for x in (f"unknown keys {unknown}" if unknown else "",
+                                       f"missing keys {missing}" if missing else "") if x)
+        return None, _err(400, "BAD_REQUEST", detail)
+    return body, None
+
+
+def _op_response(res):
+    """OpResult -> HTTP (200/201/202/400/404/409/500)."""
+    body = dict(res.data)
+    body.setdefault("message", res.message)
+    if not res.ok:
+        body.setdefault("error", "FAILED")
+        body.setdefault("detail", res.message)
+    return jsonify(body), res.code

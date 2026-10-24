@@ -13,6 +13,12 @@ EXPECTED_ROUTES = {
     ("/api/state", "GET"),
     ("/tiles/<int:z>/<int:x>/<int:y>", "GET"),
     ("/api/tiles/info", "GET"),
+    # G2: settings and mission file
+    ("/api/settings", "GET"),
+    ("/api/settings", "POST"),
+    ("/api/settings/preset/load", "POST"),
+    ("/api/settings/preset/save", "POST"),
+    ("/api/mission/load", "POST"),
 }
 
 

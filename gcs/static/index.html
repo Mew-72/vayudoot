@@ -18,12 +18,15 @@
     <div class="mission-file"><span class="label">File</span> <span id="mission-file">none loaded</span></div>
     <div class="mission-actions" role="group" aria-label="Operator actions">
       <button type="button" id="btn-load" disabled>Load mission</button>
+      <input type="file" id="file-input" class="visually-hidden" tabindex="-1" aria-hidden="true"
+             accept=".waypoints,.txt,.poly,.kml,.kmz,.geojson,.json,.csv">
       <button type="button" id="btn-prepare" disabled>Prepare</button>
       <button type="button" id="btn-start" disabled>Start</button>
       <button type="button" id="btn-recall" class="warn" disabled>Recall all</button>
       <button type="button" id="btn-abort" class="danger" disabled>Abort</button>
     </div>
     <div id="gcs-link" class="gcs-link" role="status" aria-live="polite">connecting to GCS...</div>
+    <div id="op-status" class="op-status" role="status" aria-live="polite"></div>
   </header>
 
   <main class="layout">
@@ -35,6 +38,17 @@
       <section class="panel" aria-labelledby="warnings-h">
         <h2 id="warnings-h">Warnings</h2>
         <ul id="warnings" class="warnings" aria-live="polite"></ul>
+      </section>
+
+      <section class="panel" aria-labelledby="plan-h">
+        <h2 id="plan-h">Mission plan</h2>
+        <div id="plan-summary"><p class="muted">Load the organisers' mission file (waypoints, poly, KML/KMZ, GeoJSON or CSV).</p></div>
+        <ul class="legend" aria-label="Map legend">
+          <li><span class="swatch boundary" aria-hidden="true"></span>Boundary</li>
+          <li><span class="swatch fence" aria-hidden="true"></span>Geofence</li>
+          <li><span class="swatch safe" aria-hidden="true"></span>Safe area</li>
+          <li><span class="swatch path" aria-hidden="true"></span>Scout path</li>
+        </ul>
       </section>
 
       <section class="panel" aria-labelledby="fleet-h">
@@ -57,9 +71,22 @@
         <p>Live video panel arrives with the video relay.</p>
       </section>
 
-      <section class="panel placeholder" aria-labelledby="settings-h">
+      <section class="panel" aria-labelledby="settings-h">
         <h2 id="settings-h">Settings</h2>
-        <p>Mission settings editor arrives with the settings model.</p>
+        <p id="settings-lock" class="muted" aria-live="polite">Editable until Start.</p>
+        <div class="presets" role="group" aria-label="Presets">
+          <label for="preset-select">Preset</label>
+          <select id="preset-select"></select>
+          <button type="button" id="btn-preset-load">Load preset</button>
+          <label for="preset-name">Save as</label>
+          <input type="text" id="preset-name" maxlength="40" pattern="[A-Za-z0-9_\-]{1,40}" placeholder="field_name">
+          <button type="button" id="btn-preset-save">Save preset</button>
+        </div>
+        <ul id="settings-issues" class="issues" aria-live="polite"></ul>
+        <form id="settings-form" novalidate>
+          <div id="settings-fields"></div>
+          <button type="submit" id="btn-settings-apply">Apply settings</button>
+        </form>
       </section>
 
       <section class="panel" aria-labelledby="log-h">

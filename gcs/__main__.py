@@ -58,12 +58,18 @@ def run_cli(fleet: Fleet, duration: float | None, out=sys.stdout) -> None:
 def run_server(cfg, fleet: Fleet, duration: float | None) -> None:
     from werkzeug.serving import make_server
 
+    from gcs.board_view import EmptyBoard
     from gcs.orchestrator import Orchestrator
     from gcs.server import AppContext, create_app
+    from gcs.session_log import SessionLog
+    from gcs.settings import SettingsStore
 
-    orch = Orchestrator(cfg, fleet)
+    store = SettingsStore(cfg)
+    board = EmptyBoard()                       # MissionBoard from G4
+    session_root = cfg.resolve(cfg.gcs.session_root)
+    orch = Orchestrator(cfg, fleet, store, board, session_factory=lambda: SessionLog(session_root))
     orch.start()
-    app = create_app(AppContext(cfg=cfg, orchestrator=orch, fleet=fleet))
+    app = create_app(AppContext(cfg=cfg, orchestrator=orch, fleet=fleet, store=store, board=board))
     host, port = cfg.gcs.host, cfg.gcs.port
     if host not in LOOPBACK:
         log.warning("GCS UI has no authentication; binding to %s exposes abort/recall to the network", host)
@@ -78,6 +84,8 @@ def run_server(cfg, fleet: Fleet, duration: float | None) -> None:
     finally:
         srv.server_close()
         orch.stop()
+        if orch.session is not None:
+            orch.session.close()
 
 
 def main(argv=None) -> int:

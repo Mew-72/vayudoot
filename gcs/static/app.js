@@ -9,6 +9,14 @@
   var trails = {};       // drone id -> L.polyline
   var centred = false;
   var gcsOk = null;
+  var planLayer = null;  // L.layerGroup with boundary / fence / safe area / scout path / pad
+  var planKey = "";
+  var fitKey = "";
+  var summaryKey = "";
+  var settingsDoc = null;
+  var settingsEditable = null;
+  var lastLocked = null;
+  var COLORS = { boundary: "#ffd600", fence: "#ff1744", safe: "#40a9ff", path: "#ffffff", pad: "#e040fb" };
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -44,6 +52,358 @@
       maxZoom: 21,
       attribution: escapeHtml((info && info.attribution) || "")
     }).addTo(map);
+    planLayer = L.layerGroup().addTo(map);
+  }
+
+  // ------------------------------------------------------------------ operator requests
+  function setStatus(text, bad) {
+    var e = document.getElementById("op-status");
+    e.textContent = text;
+    e.className = "op-status" + (bad ? " bad" : "");
+  }
+
+  function post(path, body, isForm) {
+    var opts = { method: "POST", headers: { "X-RescueSwarm": "1" }, cache: "no-store" };
+    if (isForm) {
+      opts.body = body;
+    } else {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(path, opts).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) { return { status: r.status, body: j }; });
+    });
+  }
+
+  function failText(res) {
+    var b = res.body || {};
+    return "HTTP " + res.status + ": " + (b.error || "") + (b.detail ? " - " + b.detail : "");
+  }
+
+  function initLoad() {
+    var input = document.getElementById("file-input");
+    document.getElementById("btn-load").addEventListener("click", function () {
+      input.value = "";
+      input.click();
+    });
+    input.addEventListener("change", function () {
+      var f = input.files && input.files[0];
+      if (!f) { return; }
+      var fd = new FormData();
+      fd.append("file", f, f.name);
+      setStatus("Loading " + f.name + " ...", false);
+      post("/api/mission/load", fd, true).then(function (res) {
+        if (res.status === 200) {
+          setStatus(res.body.message || ("Loaded " + f.name), false);
+          fitKey = "";
+        } else if (res.status === 202) {
+          setStatus("Loading " + f.name + ": still processing (see operator log)", false);
+        } else {
+          setStatus("Mission file rejected: " + failText(res), true);
+        }
+      }).catch(function () { setStatus("Mission file upload failed (GCS not responding)", true); });
+    });
+  }
+
+  // ------------------------------------------------------------------ plan: boundaries, path, estimates
+  function padRadius() {
+    var v = settingsDoc && settingsDoc.values && settingsDoc.values.pad_radius_m;
+    return typeof v === "number" ? v : 4;
+  }
+
+  function drawPlan(p) {
+    var key = JSON.stringify([p.boundary, p.fence, p.safe, p.scout_path, p.pad, padRadius()]);
+    if (key === planKey || !planLayer) { return; }
+    planKey = key;
+    planLayer.clearLayers();
+    if (p.boundary.length) {
+      L.polygon(p.boundary, { color: COLORS.boundary, weight: 3, fill: false, interactive: false }).addTo(planLayer);
+    }
+    if (p.fence.length) {
+      L.polygon(p.fence, { color: COLORS.fence, weight: 2, dashArray: "8 6", fill: false, interactive: false }).addTo(planLayer);
+    }
+    if (p.safe.length) {
+      L.polygon(p.safe, { color: COLORS.safe, weight: 2, dashArray: "3 6", fillOpacity: 0.06, interactive: false }).addTo(planLayer);
+    }
+    if (p.scout_path.length) {
+      L.polyline(p.scout_path, { color: COLORS.path, weight: 2, opacity: 0.9, interactive: false }).addTo(planLayer);
+    }
+    if (p.pad) {
+      L.circle(p.pad, { radius: padRadius(), color: COLORS.pad, weight: 2, fill: false, interactive: false }).addTo(planLayer);
+    }
+    var bkey = JSON.stringify(p.boundary);
+    if (p.boundary.length && bkey !== fitKey) {
+      fitKey = bkey;
+      map.fitBounds(L.latLngBounds(p.boundary), { padding: [24, 24] });
+      centred = true;
+    }
+  }
+
+  function issueList(cls, items) {
+    var ul = el("ul", "issues " + cls);
+    items.forEach(function (it) { ul.appendChild(el("li", null, (it.code ? it.code + ": " : "") + it.message)); });
+    return ul;
+  }
+
+  function renderPlanSummary(state) {
+    var m = state.mission, f = m.file || {}, p = state.plan, e = p.estimates;
+    var key = JSON.stringify([f, e, p.validation, m.state]);
+    if (key === summaryKey) { return; }
+    summaryKey = key;
+    var box = document.getElementById("plan-summary");
+    var frag = document.createDocumentFragment();
+    if (!f.name) {
+      frag.appendChild(el("p", "muted", "Load the organisers' mission file (waypoints, poly, KML/KMZ, GeoJSON or CSV)."));
+      box.replaceChildren(frag);
+      return;
+    }
+    var dl = el("dl", "estimates");
+    addField(dl, "File", f.name + " (" + (f.format || "?") + ")");
+    addField(dl, "Area", f.area_m2 === null ? "-" : (f.area_m2 / 10000).toFixed(2) + " ha");
+    addField(dl, "Scout time", e.scout_time_s === null ? "-" : mmss(e.scout_time_s));
+    addField(dl, "Scout path", fmt(e.path_m, 0, " m"));
+    addField(dl, "Swath", fmt(e.swath_m, 1, " m"));
+    addField(dl, "Strip spacing", fmt(e.spacing_m, 1, " m"));
+    addField(dl, "Photo every", fmt(e.trigger_m, 1, " m"));
+    addField(dl, "Photos", fmt(e.photos, 0));
+    frag.appendChild(dl);
+    var errs = p.validation.errors || [], warns = (p.validation.warnings || []).slice();
+    (f.warnings || []).forEach(function (w) { warns.push({ code: "", message: w }); });
+    if (errs.length) {
+      frag.appendChild(el("h3", "issue-h bad", "Plan errors (" + errs.length + ")"));
+      frag.appendChild(issueList("error", errs));
+    }
+    if (warns.length) {
+      frag.appendChild(el("h3", "issue-h", "Warnings (" + warns.length + ")"));
+      frag.appendChild(issueList("warning", warns));
+    }
+    if (!errs.length) { frag.appendChild(el("p", "ok-text", "Plan valid: every scout segment inside the safe area.")); }
+    box.replaceChildren(frag);
+  }
+
+  // ------------------------------------------------------------------ settings tab
+  function fieldId(key) { return "set-" + key.replace(/[^A-Za-z0-9_-]/g, "_"); }
+
+  function rangeText(s) {
+    var parts = [];
+    if (s.unit) { parts.push(s.unit); }
+    if (s.min !== null && s.max !== null) { parts.push(s.min + " to " + s.max); }
+    if (s.type === "float_or_null") { parts.push("empty = auto"); }
+    return parts.join(", ");
+  }
+
+  function fieldRow(s, value) {
+    var id = fieldId(s.key);
+    var row = el("div", "field");
+    var label = el("label", null, s.label);
+    label.setAttribute("for", id);
+    label.title = s.help;
+    var input;
+    if (s.type === "enum") {
+      input = el("select");
+      s.choices.forEach(function (c) {
+        var o = el("option", null, c);
+        o.value = c;
+        if (c === value) { o.selected = true; }
+        input.appendChild(o);
+      });
+    } else if (s.type === "bool") {
+      input = el("input");
+      input.type = "checkbox";
+      input.checked = !!value;
+    } else {
+      input = el("input");
+      input.type = "number";
+      input.step = s.type === "int" ? "1" : "any";
+      if (s.min !== null) { input.min = String(s.min); }
+      if (s.max !== null) { input.max = String(s.max); }
+      input.value = value === null || value === undefined ? "" : String(value);
+      if (s.type === "float_or_null") { input.placeholder = "auto"; }
+    }
+    input.id = id;
+    input.name = s.key;
+    var hint = el("span", "hint", rangeText(s));
+    hint.id = id + "-hint";
+    var help = el("span", "help", s.help);
+    help.id = id + "-help";
+    var err = el("span", "field-error");
+    err.id = id + "-err";
+    input.setAttribute("aria-describedby", hint.id + " " + help.id + " " + err.id);
+    row.appendChild(label);
+    row.appendChild(input);
+    row.appendChild(hint);
+    row.appendChild(help);
+    row.appendChild(err);
+    return row;
+  }
+
+  function renderSettings(doc) {
+    var box = document.getElementById("settings-fields");
+    var frag = document.createDocumentFragment();
+    var groups = [], byGroup = {};
+    doc.schema.forEach(function (s) {
+      if (!byGroup[s.group]) { byGroup[s.group] = []; groups.push(s.group); }
+      byGroup[s.group].push(s);
+    });
+    groups.forEach(function (g) {
+      var fs = el("fieldset");
+      fs.appendChild(el("legend", null, g));
+      byGroup[g].forEach(function (s) { fs.appendChild(fieldRow(s, doc.values[s.key])); });
+      frag.appendChild(fs);
+    });
+    box.replaceChildren(frag);
+    renderPresets(doc.presets);
+    renderSettingsIssues(doc.validation, []);
+    settingsEditable = null;
+  }
+
+  function renderPresets(p) {
+    var sel = document.getElementById("preset-select");
+    var frag = document.createDocumentFragment();
+    [["Built-in", p.builtin], ["Saved", p.user]].forEach(function (pair) {
+      if (!pair[1].length) { return; }
+      var og = el("optgroup");
+      og.label = pair[0];
+      pair[1].forEach(function (n) { var o = el("option", null, n); o.value = n; og.appendChild(o); });
+      frag.appendChild(og);
+    });
+    sel.replaceChildren(frag);
+  }
+
+  function clearFieldErrors() {
+    document.querySelectorAll("#settings-fields .field-error").forEach(function (e) { e.textContent = ""; });
+    document.querySelectorAll("#settings-fields [aria-invalid]").forEach(function (e) { e.removeAttribute("aria-invalid"); });
+    document.querySelectorAll("#settings-fields .has-issue").forEach(function (e) { e.classList.remove("has-issue"); });
+  }
+
+  function markField(key, msg, invalid) {
+    var input = document.getElementById(fieldId(key));
+    if (!input) { return; }
+    input.parentNode.classList.add("has-issue");
+    if (invalid) {
+      input.setAttribute("aria-invalid", "true");
+      document.getElementById(fieldId(key) + "-err").textContent = msg;
+    }
+  }
+
+  function renderSettingsIssues(validation, fieldErrors) {
+    clearFieldErrors();
+    var ul = document.getElementById("settings-issues");
+    var frag = document.createDocumentFragment();
+    fieldErrors.forEach(function (i) {
+      frag.appendChild(el("li", "error", i.message));
+      i.keys.forEach(function (k) { markField(k, i.message, true); });
+    });
+    var v = validation || { errors: [], warnings: [] };
+    v.errors.forEach(function (i) {
+      if (fieldErrors.length) { return; }
+      frag.appendChild(el("li", "error", i.rule + ": " + i.message));
+      i.keys.forEach(function (k) { markField(k, "", false); });
+    });
+    v.warnings.forEach(function (i) { frag.appendChild(el("li", "warning", i.rule + ": " + i.message)); });
+    if (!fieldErrors.length && !v.errors.length) {
+      frag.appendChild(el("li", "ok-text", "All cross-checks pass."));
+    }
+    ul.replaceChildren(frag);
+  }
+
+  function readField(s) {
+    var e = document.getElementById(fieldId(s.key));
+    if (s.type === "bool") { return { ok: true, v: e.checked }; }
+    if (s.type === "enum") { return { ok: true, v: e.value }; }
+    var t = e.value.trim();
+    if (t === "") {
+      if (s.type === "float_or_null") { return { ok: true, v: null }; }
+      return { ok: false, msg: s.label + ": a value is required" };
+    }
+    var n = Number(t);
+    if (!isFinite(n)) { return { ok: false, msg: s.label + ": must be a number" }; }
+    if (s.type === "int" && Math.floor(n) !== n) { return { ok: false, msg: s.label + ": must be a whole number" }; }
+    return { ok: true, v: n };
+  }
+
+  function loadSettings() {
+    return fetch("/api/settings", { cache: "no-store" })
+      .then(function (r) { if (!r.ok) { throw new Error("HTTP " + r.status); } return r.json(); })
+      .then(function (doc) { settingsDoc = doc; renderSettings(doc); applySettingsEditable(lastAllowedSettings); })
+      .catch(function () { setStatus("Could not read settings from the GCS", true); });
+  }
+
+  function afterSettingsOp(res, okText) {
+    if (res.status === 200 || res.status === 201) {
+      setStatus(okText, false);
+      return loadSettings();
+    }
+    if (res.status === 202) { setStatus("Settings change still processing (see operator log)", false); return null; }
+    var b = res.body || {};
+    if (res.status === 400 && b.validation) {
+      renderSettingsIssues(b.validation, b.validation.errors.filter(function (i) {
+        return ["type", "range", "choice", "unknown_key"].indexOf(i.rule) >= 0;
+      }));
+    }
+    setStatus("Settings rejected: " + failText(res), true);
+    return null;
+  }
+
+  function initSettings() {
+    document.getElementById("settings-form").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      if (!settingsDoc) { return; }
+      var changes = {}, local = [];
+      settingsDoc.schema.forEach(function (s) {
+        var r = readField(s);
+        if (!r.ok) { local.push({ rule: "type", keys: [s.key], message: r.msg }); return; }
+        if (r.v !== settingsDoc.values[s.key]) { changes[s.key] = r.v; }
+      });
+      if (local.length) {
+        renderSettingsIssues(settingsDoc.validation, local);
+        setStatus("Fix the highlighted settings", true);
+        return;
+      }
+      if (!Object.keys(changes).length) { setStatus("No settings changed", false); return; }
+      post("/api/settings", { values: changes }).then(function (res) { afterSettingsOp(res, "Settings applied"); })
+        .catch(function () { setStatus("Settings update failed (GCS not responding)", true); });
+    });
+    document.getElementById("btn-preset-load").addEventListener("click", function () {
+      var name = document.getElementById("preset-select").value;
+      if (!name) { return; }
+      post("/api/settings/preset/load", { name: name })
+        .then(function (res) { afterSettingsOp(res, "Preset " + name + " loaded"); })
+        .catch(function () { setStatus("Preset load failed (GCS not responding)", true); });
+    });
+    document.getElementById("btn-preset-save").addEventListener("click", function () {
+      var name = document.getElementById("preset-name").value.trim();
+      if (!/^[A-Za-z0-9_-]{1,40}$/.test(name)) {
+        setStatus("Preset name: 1-40 letters, digits, _ or -", true);
+        return;
+      }
+      post("/api/settings/preset/save", { name: name })
+        .then(function (res) { afterSettingsOp(res, "Preset " + name + " saved"); })
+        .catch(function () { setStatus("Preset save failed (GCS not responding)", true); });
+    });
+  }
+
+  var lastAllowedSettings = false;
+
+  function applySettingsEditable(allowed) {
+    lastAllowedSettings = allowed;
+    var locked = settingsDoc ? settingsDoc.locked : false;
+    var editable = allowed && !locked;
+    if (editable === settingsEditable) { return; }
+    settingsEditable = editable;
+    document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, " +
+      ".presets input, .presets select, .presets button").forEach(function (e) { e.disabled = !editable; });
+    document.getElementById("settings-lock").textContent = locked ?
+      "Locked: settings cannot change after Start." :
+      (editable ? "Editable until Start." : "Not editable in the current mission state.");
+  }
+
+  function updateSettingsState(state) {
+    var m = state.mission;
+    if (lastLocked !== null && m.settings_locked !== lastLocked) { loadSettings(); }
+    lastLocked = m.settings_locked;
+    if (settingsDoc) { settingsDoc.locked = m.settings_locked; }
+    applySettingsEditable((m.allowed_actions || []).indexOf("settings") >= 0);
   }
 
   function droneIcon(d) {
@@ -199,8 +559,11 @@
         updateMission(state.mission);
         updateWarnings(state);
         updateFleet(state.drones);
+        drawPlan(state.plan);
+        renderPlanSummary(state);
         updateMap(state.drones);
         updateEvents(state);
+        updateSettingsState(state);
       })
       .catch(function () { setGcsLink(false, "GCS SERVER NOT RESPONDING"); })
       .then(function () { setTimeout(poll, POLL_MS); });
@@ -209,5 +572,11 @@
   fetch("/api/tiles/info", { cache: "no-store" })
     .then(function (r) { return r.json(); })
     .catch(function () { return null; })
-    .then(function (info) { initMap(info); poll(); });
+    .then(function (info) {
+      initMap(info);
+      initLoad();
+      initSettings();
+      loadSettings();
+      poll();
+    });
 })();

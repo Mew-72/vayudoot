@@ -96,21 +96,44 @@ def drone_section(d, pub: PublishedState, videos: dict | None) -> dict:
 def mission_section(pub: PublishedState) -> dict:
     m = pub.mission
     mf = pub.mission_file
+    limit = pub.settings.get("time_limit_s")
+    reserve = pub.settings.get("recall_reserve_s")
     return {"state": m.state.value, "since_s": _r(pub.t - m.since, 1), "reason": m.reason,
             "elapsed_s": _r(pub.t - m.start_t, 1) if m.start_t is not None else None,
-            "time_limit_s": None, "recall_at_s": None,
+            "time_limit_s": limit, "recall_at_s": limit - reserve if limit is not None and reserve is not None else None,
             "countdown_s": _r(max(0.0, m.countdown_end - pub.t), 1) if m.countdown_end is not None else None,
-            "settings_locked": pub.settings_locked, "session_dir": None,
+            "settings_locked": pub.settings_locked, "session_dir": pub.session_dir,
             "allowed_actions": list(pub.allowed_actions),
-            "file": {"name": getattr(mf, "name", None), "format": getattr(mf, "format", None),
-                     "area_m2": getattr(mf, "area_m2", None), "warnings": list(getattr(mf, "warnings", ()))}}
+            "file": {"name": getattr(mf, "name", None), "format": getattr(mf, "source_format", None),
+                     "area_m2": _r(getattr(mf, "area_m2", None), 1), "warnings": list(getattr(mf, "warnings", ()))}}
+
+
+def _ll_list(points) -> list:
+    return [[_r(a, 7), _r(b, 7)] for a, b in points]
 
 
 def plan_section(pub: PublishedState) -> dict:
-    return {"boundary": [], "fence": [], "safe": [], "scout_path": [], "pad": None,
-            "estimates": {"scout_time_s": None, "path_m": None, "swath_m": None, "spacing_m": None,
-                          "trigger_m": None, "photos": None},
-            "validation": {"errors": [], "warnings": []}}
+    p = pub.plan
+    out = {"boundary": [], "fence": [], "safe": [], "scout_path": [], "pad": None,
+           "estimates": {"scout_time_s": None, "path_m": None, "swath_m": None, "spacing_m": None,
+                         "trigger_m": None, "photos": None},
+           "validation": {"errors": [], "warnings": []}}
+    if p is None:
+        if pub.mission_file is not None:
+            out["boundary"] = _ll_list(pub.mission_file.boundary_ll)
+        if pub.plan_error:
+            out["validation"]["errors"] = [{"code": pub.plan_error["code"], "message": pub.plan_error["message"]}]
+        return out
+    a, s = p.areas, p.scout
+    out.update({
+        "boundary": _ll_list(a.boundary_ll), "fence": _ll_list(a.fence_ll), "safe": _ll_list(a.safe_ll),
+        "scout_path": _ll_list(s.path_ll), "pad": [_r(p.pad_ll[0], 7), _r(p.pad_ll[1], 7)] if p.pad_ll else None,
+        "estimates": {"scout_time_s": _r(s.est_time_s, 1), "path_m": _r(s.length_m, 1), "swath_m": _r(s.swath_m, 2),
+                      "spacing_m": _r(s.spacing_m, 2), "trigger_m": _r(s.trigger_m, 2), "photos": s.est_photos},
+        "validation": {"errors": [{"code": e.rule, "message": e.message} for e in p.validation.errors],
+                       "warnings": [{"code": w.rule, "message": w.message} for w in p.validation.warnings]},
+    })
+    return out
 
 
 def progress_section(pub: PublishedState, cfg) -> dict:

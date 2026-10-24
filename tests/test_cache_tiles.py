@@ -145,6 +145,10 @@ def test_boundary_points_formats(tmp_path):
             "1\t0\t3\t16\t0\t0\t0\t0\t-35.1\t149.1\t15\t1", "2\t0\t3\t16\t0\t0\t0\t0\t-35.2\t149.2\t15\t1"]
     wp.write_text("\n".join(rows) + "\n")
     assert cache_tiles.boundary_points(str(wp)) == [(-35.1, 149.1), (-35.2, 149.2)]
+    fix = ROOT / "tests" / "fixtures" / "missions"
+    for name in ("square.kml", "square.csv", "square_fence.waypoints"):        # via gcs.mission_file parsers
+        pts = cache_tiles.boundary_points(str(fix / name))
+        assert len(pts) == 4 and pts[0] == pytest.approx((-35.363553, 149.164679))
     s, w, n, e = cache_tiles.bbox_of([(-35.1, 149.1), (-35.2, 149.2)], 111.32)
     assert s == pytest.approx(-35.201) and n == pytest.approx(-35.099)
     assert w < 149.1 and e > 149.2

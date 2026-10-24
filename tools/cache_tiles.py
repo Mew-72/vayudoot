@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from gcs.config import ConfigError, load_config  # noqa: E402
+from gcs.mission_file import MissionFileError, parse_points  # noqa: E402
 from gcs.tiles import MAX_ZOOM, count_tiles, tiles_for_bbox  # noqa: E402
 
 USER_AGENT = "RescueSwarm-tilecache/1.0"
@@ -47,61 +48,26 @@ class CacheError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------------------------- boundary input
-def _ring_from_geojson(obj) -> list[tuple[float, float]]:
-    """Largest polygon exterior ring of a FeatureCollection/Feature/Polygon/MultiPolygon, as (lat, lon)."""
-    rings = []
-
-    def walk(g):
-        if not isinstance(g, dict):
-            return
-        t = g.get("type")
-        if t == "FeatureCollection":
-            for f in g.get("features", []):
-                walk(f)
-        elif t == "Feature":
-            walk(g.get("geometry"))
-        elif t == "Polygon":
-            rings.append(g["coordinates"][0])
-        elif t == "MultiPolygon":
-            rings.extend(p[0] for p in g["coordinates"])
-
-    walk(obj)
-    if not rings:
-        raise CacheError("no Polygon found in GeoJSON")
-    ring = max(rings, key=len)
-    return [(float(c[1]), float(c[0])) for c in ring]
-
-
 def boundary_points(path: str) -> list[tuple[float, float]]:
-    """Minimal boundary reader (.poly, .waypoints, GeoJSON, demo-config JSON) for picking a bbox.
-    Full validation is gcs/mission_file.py's job (G2); here we only need the extent."""
+    """Boundary vertices of any mission file the GCS accepts (gcs.mission_file parsers: .waypoints, .poly,
+    .kml, .kmz, .geojson/.json, .csv), or a make_mission/demo config JSON with boundary_latlon.
+    Only the extent is needed here, so the area/shape validation of the GCS is not applied."""
     p = Path(path)
-    text = p.read_text(encoding="utf-8", errors="replace")
-    ext = p.suffix.lower()
-    pts: list[tuple[float, float]] = []
-    if ext == ".poly":
-        for line in text.splitlines():
-            line = line.split("#", 1)[0].strip()
-            if line:
-                a, b = line.split()[:2]
-                pts.append((float(a), float(b)))
-    elif ext in (".waypoints", ".txt"):
-        lines = text.splitlines()
-        if not lines or not lines[0].startswith("QGC WPL"):
-            raise CacheError("not a QGC WPL .waypoints file")
-        rows = [ln.split("\t") for ln in lines[1:] if ln.strip()]
-        fence = [(float(r[8]), float(r[9])) for r in rows if len(r) >= 12 and int(float(r[3])) == 5001]
-        wps = [(float(r[8]), float(r[9])) for r in rows
-               if len(r) >= 12 and int(r[0]) > 0 and int(float(r[3])) == 16 and (float(r[8]), float(r[9])) != (0.0, 0.0)]
-        pts = fence or wps
-    elif ext in (".geojson", ".json"):
-        obj = json.loads(text)
+    data = p.read_bytes()
+    if p.suffix.lower() == ".json":
+        try:
+            obj = json.loads(data.decode("utf-8-sig"))
+        except ValueError:
+            obj = None
         if isinstance(obj, dict) and "boundary_latlon" in obj:
             pts = [(float(a), float(b)) for a, b in obj["boundary_latlon"]]
-        else:
-            pts = _ring_from_geojson(obj)
-    else:
-        raise CacheError(f"unsupported mission file type {ext!r} for --mission (use .poly/.waypoints/.geojson or --bbox)")
+            if len(pts) < 2:
+                raise CacheError(f"{path}: fewer than 2 boundary points")
+            return pts
+    try:
+        _, pts, _, _ = parse_points(p.name, data)
+    except MissionFileError as e:
+        raise CacheError(f"{path}: {e.code}: {e.detail}") from None
     if len(pts) < 2:
         raise CacheError(f"{path}: fewer than 2 boundary points")
     return pts
@@ -233,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--source", default=None, help="tile source name from the config (default: tiles.default_source)")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--bbox", type=parse_bbox, help="S,W,N,E in degrees (write --bbox=-35.36,... when S is negative)")
-    g.add_argument("--mission", help="boundary file (.poly, .waypoints, .geojson)")
+    g.add_argument("--mission", help="boundary file (.waypoints, .poly, .kml, .kmz, .geojson, .csv)")
     ap.add_argument("--buffer-m", type=float, default=None,
                     help=f"margin around the area (default {DEFAULT_BUFFER_M:.0f} m for --mission, 0 for --bbox)")
     ap.add_argument("--zoom", type=parse_zoom, default=(14, 19), help="Z or ZMIN-ZMAX (default 14-19)")
