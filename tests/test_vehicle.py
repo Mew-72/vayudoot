@@ -265,6 +265,14 @@ def test_port_error_reported_with_hint(links):
     assert link.command_long(mav.MAV_CMD_DO_SET_MODE, [1, 6]).accepted is False
 
 
+def test_missing_com_port_is_port_error_with_real_serial_backend(links):
+    pytest.importorskip("serial")
+    d = dataclasses.replace(_scout_on_port(free_udp_port()), connection="COM250")
+    link = links(d)
+    assert wait_for(lambda: link.snapshot().link_status == LinkStatus.PORT_ERROR, 5.0)
+    assert "SerialException" in link._port_error and "port busy?" in link._port_error
+
+
 def test_state_at_interpolates(fleet):
     link = fleet.links["scout"]
     assert wait_for(lambda: len(link._pos) >= 3 and len(link._att) >= 3, 3.0)
