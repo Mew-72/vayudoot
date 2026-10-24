@@ -15,79 +15,10 @@ import math
 import os
 import sys
 
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import Polygon
 
 from geo import LocalFrame, dist_m, point_in_polygon
-
-
-def rot_pt(p, ang_deg, origin):
-    a = math.radians(ang_deg)
-    c, s = math.cos(a), math.sin(a)
-    x, y = p[0] - origin[0], p[1] - origin[1]
-    return (origin[0] + x * c - y * s, origin[1] + x * s + y * c)
-
-
-def long_edge_angle(poly):
-    rect = poly.minimum_rotated_rectangle
-    xs, ys = rect.exterior.coords.xy
-    best, ang = -1.0, 0.0
-    for i in range(4):
-        dx, dy = xs[i + 1] - xs[i], ys[i + 1] - ys[i]
-        length = math.hypot(dx, dy)
-        if length > best:
-            best, ang = length, math.degrees(math.atan2(dy, dx))
-    return ang
-
-
-def lawnmower(poly, spacing, angle_deg, reverse=False, flip0=False):
-    """Back-and-forth waypoints inside poly (local metres). Returns list of (x, y)."""
-    c = poly.centroid
-    origin = (c.x, c.y)
-    from shapely import affinity
-    rot = affinity.rotate(poly, -angle_deg, origin=origin)
-    minx, miny, maxx, maxy = rot.bounds
-    n = max(1, math.ceil((maxy - miny) / spacing))
-    step = (maxy - miny) / n
-    ys = [miny + (i + 0.5) * step for i in range(n)]
-    if reverse:
-        ys.reverse()
-    pts, flip = [], flip0
-    for y in ys:
-        seg = rot.intersection(LineString([(minx - 1.0, y), (maxx + 1.0, y)]))
-        if seg.geom_type == "LineString":
-            parts = [seg]
-        else:
-            parts = [g for g in getattr(seg, "geoms", []) if g.geom_type == "LineString"]
-        ends = []
-        for g in parts:
-            if g.length < 0.5:
-                continue
-            a, b = sorted([g.coords[0], g.coords[-1]])      # left -> right
-            ends.append((a, b))
-        ends.sort(key=lambda ab: ab[0][0])
-        if flip:
-            ends = [(b, a) for (a, b) in ends[::-1]]
-        for a, b in ends:
-            pts += [a, b]
-        flip = not flip
-    return [rot_pt(p, angle_deg, origin) for p in pts]
-
-
-def path_length(pts):
-    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
-
-
-def write_waypoints(path, home, wps, alt, speed):
-    rows = []
-    rows.append((0, 1, 0, 16, 0, 0, 0, 0, home[0], home[1], 0.0))              # home placeholder
-    rows.append((1, 0, 3, 178, 1, speed, -1, 0, 0.0, 0.0, 0.0))                # change speed
-    for lat, lon in wps:
-        rows.append((len(rows), 0, 3, 16, 0, 0, 0, 0, lat, lon, alt))
-    rows.append((len(rows), 0, 3, 20, 0, 0, 0, 0, 0.0, 0.0, 0.0))              # RTL
-    with open(path, "w") as f:
-        f.write("QGC WPL 110\n")
-        for r in rows:
-            f.write("\t".join(str(x) if not isinstance(x, float) else f"{x:.8f}" for x in r) + "\t1\n")
+from gcs.planner import lawnmower, long_edge_angle, path_length, rot_pt, write_waypoints  # noqa: F401  (moved to gcs/planner.py)
 
 
 def main():
