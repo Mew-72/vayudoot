@@ -2,3 +2,6 @@ tests/golden/** -text
 *.png binary
 *.kmz binary
 *.sh text eol=lf
+# vendored third-party files stay byte-identical to the verified npm tarball (SHA256 in third_party/)
+gcs/static/vendor/** -text
+third_party/** -text

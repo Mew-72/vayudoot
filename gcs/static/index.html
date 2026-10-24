@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RescueSwarm GCS</title>
+  <link rel="stylesheet" href="/static/vendor/leaflet-1.9.4/leaflet.css">
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="mission-bar" aria-label="Mission">
+    <h1>RescueSwarm GCS</h1>
+    <div class="mission-state">
+      <span class="label">Mission</span>
+      <strong id="mission-state">IDLE</strong>
+    </div>
+    <div class="mission-timer"><span class="label">Elapsed</span> <span id="mission-elapsed">--:--</span></div>
+    <div class="mission-file"><span class="label">File</span> <span id="mission-file">none loaded</span></div>
+    <div class="mission-actions" role="group" aria-label="Operator actions">
+      <button type="button" id="btn-load" disabled>Load mission</button>
+      <button type="button" id="btn-prepare" disabled>Prepare</button>
+      <button type="button" id="btn-start" disabled>Start</button>
+      <button type="button" id="btn-recall" class="warn" disabled>Recall all</button>
+      <button type="button" id="btn-abort" class="danger" disabled>Abort</button>
+    </div>
+    <div id="gcs-link" class="gcs-link" role="status" aria-live="polite">connecting to GCS...</div>
+  </header>
+
+  <main class="layout">
+    <section class="map-wrap" aria-label="Map">
+      <div id="map" role="application" aria-label="Fleet map"></div>
+    </section>
+
+    <aside class="side" aria-label="Fleet and mission panels">
+      <section class="panel" aria-labelledby="warnings-h">
+        <h2 id="warnings-h">Warnings</h2>
+        <ul id="warnings" class="warnings" aria-live="polite"></ul>
+      </section>
+
+      <section class="panel" aria-labelledby="fleet-h">
+        <h2 id="fleet-h">Fleet</h2>
+        <div id="fleet" class="fleet"></div>
+      </section>
+
+      <section class="panel placeholder" aria-labelledby="checklist-h">
+        <h2 id="checklist-h">Preflight checklist</h2>
+        <p>Available after a mission file is loaded and Prepare is run.</p>
+      </section>
+
+      <section class="panel placeholder" aria-labelledby="survivors-h">
+        <h2 id="survivors-h">Survivors and deliveries</h2>
+        <p>No survivors reported.</p>
+      </section>
+
+      <section class="panel placeholder" aria-labelledby="video-h">
+        <h2 id="video-h">Video</h2>
+        <p>Live video panel arrives with the video relay.</p>
+      </section>
+
+      <section class="panel placeholder" aria-labelledby="settings-h">
+        <h2 id="settings-h">Settings</h2>
+        <p>Mission settings editor arrives with the settings model.</p>
+      </section>
+
+      <section class="panel" aria-labelledby="log-h">
+        <h2 id="log-h">Operator log and events</h2>
+        <ul id="events" class="events" aria-live="polite"></ul>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/static/vendor/leaflet-1.9.4/leaflet.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
