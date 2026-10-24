@@ -1,8 +1,13 @@
 """Orchestrator control loop (design section 13).
 
-G1 is the minimal loop from review fix #6: control thread, operator inbox, and a tick() that refreshes
-snapshots, keeps 1 Hz trails, classifies link health and publishes an immutable PublishedState. The mission
-state machine, operator commands, deconfliction and delivery arrive in G2-G5 through the same tick.
+G1: control thread, operator inbox, tick() that refreshes snapshots, keeps 1 Hz trails, classifies link
+health and publishes an immutable PublishedState.
+G2 (review fixes #6, #9, #14): the pure mission_step for the IDLE/LOADED rows, ALLOWED_ACTIONS, and the
+operator commands load_mission / update_settings / load_preset / save_preset. Every operator command runs on
+the control thread (inbox), is gated by ALLOWED_ACTIONS before touching anything, and is written to the
+operator log with an op_id. A call that takes longer than 3 s returns 202 {"pending": true, "op_id"}; the
+command still runs and its result appears in the operator log under that op_id.
+Prepare/Start/Abort/Recall and the remaining mission_step rows arrive in G3.
 """
 from __future__ import annotations
 
@@ -10,12 +15,21 @@ import logging
 import queue
 import threading
 import time
+import uuid
+from collections import deque
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Callable
 
+from gcs.board_view import EmptyBoard
+from gcs.events import Event
+from gcs.mission_file import MissionFileError, parse_mission_file
+from gcs.planner import CameraSpec, PlanError, build_plan, plan_to_dict
 from gcs.published import MissionCtx, MissionState, PublishedState  # noqa: F401  (re-exported for §13 imports)
+from gcs.session_log import SessionLog
+from gcs.settings import SettingsLocked, SettingsStore
 from gcs.vehicle import LinkStatus
 
 log = logging.getLogger("gcs.orchestrator")
@@ -23,7 +37,24 @@ log = logging.getLogger("gcs.orchestrator")
 TRAIL_LEN = 120
 TRAIL_PERIOD_S = 1.0
 OP_TIMEOUT_S = 3.0
+RECENT = 50
 HEALTH_BY_LINK = {LinkStatus.OK: "ok", LinkStatus.STALE: "stale"}   # anything else -> "lost"
+
+S = MissionState
+ALLOWED_ACTIONS: dict[MissionState, frozenset] = {
+    S.IDLE: frozenset({"load", "settings"}),
+    S.LOADED: frozenset({"load", "settings", "prepare"}),
+    S.PREPARING: frozenset(),
+    S.READY: frozenset({"load", "settings", "prepare", "start"}),
+    S.COUNTDOWN: frozenset({"abort", "recall"}),
+    S.RUNNING: frozenset({"abort", "recall"}),
+    S.RECALLING: frozenset({"abort"}),
+    S.EMERGENCY: frozenset(),
+    S.COMPLETE: frozenset({"load"}),
+}
+# operator API name -> mission_step command (update_settings, load/save preset are all "settings")
+COMMAND_OF = {"load_mission": "load", "update_settings": "settings", "load_preset": "settings",
+              "save_preset": "settings"}
 
 
 @dataclass(frozen=True)
@@ -34,23 +65,85 @@ class OpResult:
     data: dict = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class MissionInputs:
+    now: float
+    command: str | None = None          # "load"|"settings"|"prepare"|"start"|"abort"|"recall"|None
+    load_ok: bool = False
+    settings_changed: bool = False      # settings command: True for update/preset load, False for preset save
+    prepare_done: bool | None = None
+    prepare_ok: bool = False
+    settings_ok: bool = False
+    plan_ok: bool = False
+    start_precheck_ok: bool = False
+    all_down: bool = False
+    scout_finished: bool = False
+    work_remaining: bool = False
+    internal_error: bool = False
+    time_limit_s: float = 1800.0
+    recall_reserve_s: float = 180.0
+
+
+def mission_step(ctx: MissionCtx, inp: MissionInputs) -> tuple[MissionCtx, list[str], list[Event]]:
+    """Pure mission state machine. G2 rows: load (IDLE/LOADED/READY/COMPLETE -> LOADED) and settings
+    (IDLE stays IDLE; LOADED/READY -> LOADED on a change; preset save leaves the state unchanged).
+    Commands not allowed in the current state leave it unchanged (the operator API rejects them first)."""
+    st, cmd = ctx.state, inp.command
+    if cmd is None or cmd not in ALLOWED_ACTIONS[st]:
+        return ctx, [], []
+    if cmd == "load":
+        if not inp.load_ok:
+            return ctx, [], [Event("WARNING", "mission", "mission file rejected; state unchanged")]
+        intents = ["UNLOCK"] if st == S.COMPLETE else []
+        new = MissionCtx(state=S.LOADED, since=inp.now)
+        return new, intents, [Event("INFO", "mission", f"{st.value} -> LOADED (mission file loaded)")]
+    if cmd == "settings":
+        if st in (S.LOADED, S.READY) and inp.settings_changed:
+            new = replace(ctx, state=S.LOADED, since=inp.now if st != S.LOADED else ctx.since, settings_hash=None)
+            ev = [Event("INFO", "mission", "READY -> LOADED (settings changed, re-planned)")] if st == S.READY else []
+            return new, [], ev
+        return ctx, [], []
+    return ctx, [], []          # prepare/start/abort/recall rows: G3
+
+
 def link_health(status: LinkStatus) -> str:
     return HEALTH_BY_LINK.get(status, "lost")
 
 
+def _wall() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
 class Orchestrator:
-    def __init__(self, cfg, fleet, store=None, board=None, session=None, *, executor=None,
-                 clock: Callable[[], float] = time.monotonic, tick_hz: float = 5.0):
-        self.cfg, self.fleet, self.store, self.board, self.session = cfg, fleet, store, board, session
+    def __init__(self, cfg, fleet, store: SettingsStore | None = None, board=None, session: SessionLog | None = None,
+                 *, executor=None, clock: Callable[[], float] = time.monotonic, tick_hz: float = 5.0,
+                 session_factory: Callable[[], SessionLog] | None = None):
+        self.cfg, self.fleet = cfg, fleet
+        self.store = store if store is not None else SettingsStore(cfg)
+        self.board = board if board is not None else EmptyBoard()
+        self.session = session
+        self._session_factory = session_factory or (lambda: SessionLog(cfg.resolve(cfg.gcs.session_root)))
         self.executor = executor
         self._clock = clock
         self._period = 1.0 / tick_hz
         self._inbox: queue.Queue = queue.Queue()
-        self._handlers: dict[str, Callable[..., OpResult]] = {}
+        self._handlers: dict[str, Callable[..., OpResult]] = {
+            "load_mission": self._op_load, "update_settings": self._op_update_settings,
+            "load_preset": self._op_load_preset, "save_preset": self._op_save_preset}
         self._ctx = MissionCtx(state=MissionState.IDLE, since=clock())
         self._trails: dict[str, list] = {d.id: [] for d in cfg.drones}
         self._trail_t: dict[str, float] = {}
-        self._pub = PublishedState(t=self._ctx.since, wall=_wall(), mission=self._ctx)
+        self.cam = CameraSpec.from_config(cfg.camera)
+        self.scout_id = next(d.id for d in cfg.drones if d.role == "scout")
+        self.mission_file = None
+        self.plan = None
+        self.plan_error: dict | None = None
+        self._op_log: deque = deque(maxlen=RECENT)
+        self._events: deque = deque(maxlen=RECENT)
+        self._unsaved_ops: list[dict] = []          # operator entries before the first session exists
+        self._current_op_id: str | None = None
+        self._pub = PublishedState(t=self._ctx.since, wall=_wall(), mission=self._ctx,
+                                   allowed_actions=self._allowed(), settings=self.store.current())
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._errors = 0
@@ -74,32 +167,207 @@ class Orchestrator:
             self._stop.wait(max(0.0, self._period - (time.monotonic() - t0)))
 
     # ------------------------------------------------------------------ operator inbox
-    def submit(self, op: str, args: dict | None = None) -> Future:
+    def submit(self, op: str, args: dict | None = None, op_id: str | None = None) -> Future:
         """Queue an operator command for the control thread; the Future resolves to an OpResult."""
         fut: Future = Future()
-        self._inbox.put((op, dict(args or {}), fut))
+        self._inbox.put((op, dict(args or {}), fut, op_id or uuid.uuid4().hex[:12]))
         return fut
 
     def call(self, op: str, args: dict | None = None, timeout: float = OP_TIMEOUT_S) -> OpResult:
-        fut = self.submit(op, args)
+        op_id = uuid.uuid4().hex[:12]
+        fut = self.submit(op, args, op_id)
         try:
             return fut.result(timeout=timeout)
-        except TimeoutError:
-            return OpResult(True, 202, "pending", {"pending": True})
+        except FutureTimeout:
+            return OpResult(True, 202, "pending", {"pending": True, "op_id": op_id})
 
     def _drain_inbox(self) -> None:
         while True:
             try:
-                op, args, fut = self._inbox.get_nowait()
+                op, args, fut, op_id = self._inbox.get_nowait()
             except queue.Empty:
                 return
             handler = self._handlers.get(op)
+            self._current_op_id = op_id
             try:
                 res = handler(**args) if handler else OpResult(False, 400, f"unknown operation {op!r}")
             except Exception as e:                     # never let an operator command kill the loop
                 log.exception("operator command %s failed", op)
                 res = OpResult(False, 500, f"{type(e).__name__}: {e}")
+                if handler:
+                    self._log_op(op, res, {})
+            finally:
+                self._current_op_id = None
             fut.set_result(res)
+
+    # operator API (any thread)
+    def load_mission(self, filename: str, data: bytes) -> OpResult:
+        return self.call("load_mission", {"filename": filename, "data": data})
+
+    def update_settings(self, changes: dict) -> OpResult:
+        return self.call("update_settings", {"changes": changes})
+
+    def load_preset(self, name: str) -> OpResult:
+        return self.call("load_preset", {"name": name})
+
+    def save_preset(self, name: str) -> OpResult:
+        return self.call("save_preset", {"name": name})
+
+    # ------------------------------------------------------------------ operator handlers (control thread)
+    def _allowed(self) -> tuple[str, ...]:
+        return tuple(sorted(ALLOWED_ACTIONS[self._ctx.state]))
+
+    def _gate(self, op: str, args_summary: dict) -> OpResult | None:
+        cmd = COMMAND_OF[op]
+        if cmd in ALLOWED_ACTIONS[self._ctx.state]:
+            return None
+        res = OpResult(False, 409, f"{cmd} not allowed in {self._ctx.state.value}",
+                       {"error": "WRONG_STATE", "detail": f"{cmd} not allowed in {self._ctx.state.value}"})
+        self._log_op(op, res, args_summary)
+        return res
+
+    def _event(self, ev: Event) -> None:
+        rec = ev.to_dict(_wall())
+        self._events.append(rec)
+        getattr(log, ev.level.lower() if ev.level != "CRITICAL" else "critical")("%s: %s", ev.source, ev.message)
+        if self.session is not None:
+            self.session.event(ev.level, ev.source, ev.message, **ev.data)
+
+    def _log_op(self, action: str, res: OpResult, args_summary: dict) -> None:
+        rec = {"t_wall": _wall(), "action": action, "ok": res.ok, "code": res.code, "message": res.message,
+               "args": args_summary, "op_id": self._current_op_id}
+        self._op_log.append(rec)
+        log.info("operator %s -> %d %s", action, res.code, res.message)
+        if self.session is not None:
+            self.session.operator(action, res.ok, res.code, res.message, args_summary, op_id=rec["op_id"],
+                                  t_wall=rec["t_wall"])
+        else:
+            self._unsaved_ops.append(rec)
+
+    def _step(self, inp: MissionInputs) -> None:
+        prev = self._ctx.state
+        ctx, intents, events = mission_step(self._ctx, inp)
+        self._ctx = ctx
+        for it in intents:
+            if it == "UNLOCK":
+                self.store.unlock()
+            elif it == "LOCK":
+                self.store.lock()
+        for ev in events:
+            self._event(ev)
+        if ctx.state != prev:
+            log.info("mission %s -> %s", prev.value, ctx.state.value)
+
+    def _replan(self) -> None:
+        if self.mission_file is None:
+            self.plan, self.plan_error = None, None
+            return
+        try:
+            self.plan = build_plan(self.mission_file, self.store.current(), self.cam, None, scout_id=self.scout_id)
+            self.plan_error = None
+        except PlanError as e:
+            self.plan = None
+            self.plan_error = {"code": e.code, "message": e.detail}
+            self._event(Event("WARNING", "planner", f"plan failed: {e.code}: {e.detail}"))
+
+    def _mission_doc(self) -> dict:
+        mf = self.mission_file
+        return {"name": mf.name, "format": mf.source_format, "area_m2": mf.area_m2, "warnings": list(mf.warnings),
+                "boundary": [list(p) for p in mf.boundary_ll], "home": list(mf.home_ll) if mf.home_ll else None}
+
+    def _plan_doc(self) -> dict:
+        doc = plan_to_dict(self.plan)
+        if doc is None:
+            doc = {"boundary": [list(p) for p in self.mission_file.boundary_ll], "error": self.plan_error}
+        return doc
+
+    def _write_mission_json(self) -> None:
+        if self.session is not None and self.mission_file is not None:
+            self.session.write_json("mission.json", {"file": self._mission_doc(), "plan": self._plan_doc(),
+                                                     "settings": self.store.current()})
+
+    def _op_load(self, filename: str, data: bytes) -> OpResult:
+        args = {"filename": filename, "bytes": len(data)}
+        gated = self._gate("load_mission", args)
+        if gated:
+            return gated
+        now = self._clock()
+        prev = self._ctx.state
+        try:
+            mf = parse_mission_file(filename, data)
+        except MissionFileError as e:
+            self._step(MissionInputs(now=now, command="load", load_ok=False))
+            res = OpResult(False, 400, f"{e.code}: {e.detail}", {"error": e.code, "detail": e.detail})
+            self._log_op("load_mission", res, args)
+            return res
+        self._step(MissionInputs(now=now, command="load", load_ok=True))
+        if prev in (S.IDLE, S.COMPLETE):
+            self._new_session(now)
+        self.mission_file = mf
+        self._replan()
+        self._write_mission_json()
+        for w in mf.warnings:
+            self._event(Event("WARNING", "mission_file", w))
+        res = OpResult(True, 200, f"loaded {mf.name} ({mf.area_m2 / 10_000:.2f} ha)",
+                       {"mission": self._mission_doc(), "plan": self._plan_doc()})
+        self._log_op("load_mission", res, args)
+        return res
+
+    def _new_session(self, now: float) -> None:
+        if self.session is not None:
+            self.session.close()
+        self.session = self._session_factory()
+        for rec in self._unsaved_ops:
+            self.session.operator(rec["action"], rec["ok"], rec["code"], rec["message"], rec["args"],
+                                  op_id=rec["op_id"], t_wall=rec["t_wall"])
+        self._unsaved_ops.clear()
+        self.board.reset(now)
+        self._event(Event("INFO", "session", f"session folder {self.session.path}"))
+
+    def _settings_result(self, op: str, args: dict, fn, changed: bool, ok_code: int = 200) -> OpResult:
+        gated = self._gate(op, args)
+        if gated:
+            return gated
+        try:
+            rep = fn()
+        except SettingsLocked as e:
+            res = OpResult(False, 409, str(e), {"error": "SETTINGS_LOCKED", "detail": str(e)})
+        except KeyError as e:
+            res = OpResult(False, 404, f"unknown preset {e.args[0]!r}", {"error": "NOT_FOUND",
+                                                                        "detail": f"unknown preset {e.args[0]!r}"})
+        except ValueError as e:
+            res = OpResult(False, 400, str(e), {"error": "BAD_REQUEST", "detail": str(e)})
+        else:
+            if rep is not None and rep.field_errors:
+                res = OpResult(False, 400, "invalid settings", {"error": "INVALID_SETTINGS",
+                                                                "detail": "; ".join(e.message for e in rep.field_errors),
+                                                                "validation": rep.to_dict()})
+            else:
+                if changed:
+                    self._step(MissionInputs(now=self._clock(), command="settings", settings_changed=True))
+                    self._replan()
+                    self._write_mission_json()
+                else:
+                    self._step(MissionInputs(now=self._clock(), command="settings", settings_changed=False))
+                report = rep if rep is not None else self.store.report()
+                data = {"values": self.store.current(), "validation": report.to_dict()}
+                if self.plan is not None or self.plan_error is not None:
+                    data["plan"] = self._plan_doc()
+                res = OpResult(True, ok_code, "settings applied" if changed else "preset saved", data)
+        self._log_op(op, res, args)
+        return res
+
+    def _op_update_settings(self, changes: dict) -> OpResult:
+        return self._settings_result("update_settings", {"changes": changes}, lambda: self.store.update(changes), True)
+
+    def _op_load_preset(self, name: str) -> OpResult:
+        return self._settings_result("load_preset", {"name": name}, lambda: self.store.load_preset(name), True)
+
+    def _op_save_preset(self, name: str) -> OpResult:
+        def save():
+            self.store.save_preset(name)
+            return None
+        return self._settings_result("save_preset", {"name": name}, save, False, ok_code=201)
 
     # ------------------------------------------------------------------ tick
     def tick(self, now: float | None = None) -> None:
@@ -118,9 +386,13 @@ class Orchestrator:
             health = {did: link_health(s.link_status) for did, s in snaps.items()}
             commandable = {did: s.link_status != LinkStatus.SYSID_MISMATCH for did, s in snaps.items()}
             self._pub = PublishedState(
-                t=now, wall=_wall(), mission=self._ctx, snaps=snaps, health=health, commandable=commandable,
+                t=now, wall=_wall(), mission=self._ctx, mission_file=self.mission_file, snaps=snaps,
+                plan=self.plan, plan_error=self.plan_error, health=health, commandable=commandable,
                 trails={did: tuple(tr) for did, tr in self._trails.items()},
-                settings_locked=False, allowed_actions=())
+                operator_log=tuple(self._op_log), events=tuple(self._events),
+                settings_locked=self.store.locked, allowed_actions=self._allowed(),
+                settings=self.store.current(), session_dir=self.session.path if self.session else None,
+                board_stats=self.board.stats())
             self._errors = 0
         except Exception:
             self._errors += 1
@@ -130,8 +402,5 @@ class Orchestrator:
         return self._pub
 
 
-def _wall() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-__all__ = ["Orchestrator", "OpResult", "MissionCtx", "MissionState", "PublishedState", "link_health"]
+__all__ = ["Orchestrator", "OpResult", "MissionCtx", "MissionState", "PublishedState", "MissionInputs",
+           "mission_step", "ALLOWED_ACTIONS", "link_health"]

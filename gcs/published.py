@@ -45,6 +45,7 @@ class PublishedState:
     delivery: dict = field(default_factory=dict)  # drone id -> DeliveryState (G5)
     deconf: Any = None                          # DeconflictionResult (G3)
     plan: Any = None                            # MissionPlan (G2)
+    plan_error: dict | None = None              # {"code", "message"} when the areas cannot be built (G2)
     progress: dict = field(default_factory=dict)
     checklists: dict = field(default_factory=dict)  # drone id -> DroneChecklist (G3)
     health: dict = field(default_factory=dict)  # drone id -> "ok"|"stale"|"lost"|"override"|"failsafe"|"out"
@@ -58,3 +59,5 @@ class PublishedState:
     events: tuple = ()
     settings_locked: bool = False
     allowed_actions: tuple = ()
+    settings: dict = field(default_factory=dict)  # copy of the current settings values (G2)
+    session_dir: str | None = None              # current session folder (G2)

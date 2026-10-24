@@ -72,7 +72,7 @@ def test_call_times_out_as_pending_without_thread():
     orch = Orchestrator(cfg, NoFleet())
     t = time.monotonic()
     res = orch.call("anything", timeout=0.2)            # no control thread: stays queued
-    assert res.code == 202 and res.data == {"pending": True} and time.monotonic() - t < 1.0
+    assert res.code == 202 and res.data["pending"] is True and res.data["op_id"] and time.monotonic() - t < 1.0
     orch.tick()                                          # executed later, never dropped
     assert orch._inbox.empty()
 
