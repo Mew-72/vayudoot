@@ -60,7 +60,7 @@ def test_unwritable_root_counts_errors_never_raises(tmp_path, caplog):
 
 def test_later_group_stubs():
     s = SessionLog.__new__(SessionLog)
-    for fn, args in ((s.track, ("scout", None, None)), (s.board, ({},)), (s.delivery, ({},)), (s.conflict, ({},)),
+    for fn, args in ((s.track, ("scout", None, None)), (s.board, ({},)), (s.delivery, ({},)),
                      (s.drop_accuracy, ({},))):
         with pytest.raises(NotImplementedError):
             fn(*args)

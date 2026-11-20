@@ -1,0 +1,416 @@
+"""Deconfliction monitor (design section 15 + review fix #1; brief task 9).
+
+THIS IS DECONFLICTION, NOT CERTIFIED COLLISION AVOIDANCE. It keeps the GCS-commanded drones apart by
+layering, pad sequencing, vertical-move permission and a separation watchdog that makes one drone hold
+position. It relies on telemetry that can be late or wrong, cannot command an FC that is in an FC-initiated
+RTL/LAND/AUTO, and cannot stop a drone the pilot has taken over. Staggered altitudes and RTL layers are the
+primary barrier; this module is the second layer.
+
+Layers:
+- Pad sequencing: one drone at a time in the pad zone (inside pad_radius_m, below pad_clear_alt_m). Queue order:
+  every "land" request before any "takeoff"; lands by altitude ascending (lowest hover first) then battery
+  ascending; takeoffs FIFO. The head is granted only when no other airborne drone is in the pad zone, its
+  vertical move is permitted, and no airborne drone is RTL-inbound (RTL mode, not yet hovering over its home,
+  within descent_clearance_m + 30 m of the pad; review fix #1.2).
+- Pad column (review fix #1.1): while the holder is in vertical transit its permission is re-checked every
+  evaluation (including predicted positions); a denial gives holds[holder] = "pad column: <blocker>".
+  The scout has right of way and is never held: a denial for a scout holder is a warning only.
+- Vertical-move permission: band [min(alt, target) - sep_v, max(alt, target) + sep_v]; denied if another
+  airborne drone in the band is closer than descent_clearance_m horizontally (stale tracks count as closer).
+- Separation watchdog: a pair conflicts when both are airborne and horiz < sep_horizontal_m and
+  vert < sep_vertical_m, now or after sep_lookahead_s at constant velocity. The yielder is the lower-priority
+  drone that can yield (scout > pad holder > delivery drones in config order); a drone in an FC-initiated
+  RTL/LAND/AUTO or not commandable cannot yield, a drone in a GCS-commanded LAND or a takeoff can. If neither
+  can yield the conflict is a warning only. Holds release after the pair has been clear
+  (horiz >= 1.2 sep_h or vert >= sep_v + 1) for hold_release_s. In RECALLING watchdog conflicts are logged only.
+All functions except DeconflictionMonitor (which keeps the pad state and hold timers) are pure.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field, replace
+from typing import Iterable
+
+from gcs.events import Event
+
+STALE_POS_S = 2.0
+STALE_SPEED_MPS = 12.0
+STALE_MAX_M = 50.0
+RTL_INBOUND_EXTRA_M = 30.0
+FC_MODES_NO_YIELD = frozenset({"RTL", "SMART_RTL", "AUTO", "LAND"})
+
+
+@dataclass(frozen=True)
+class Intent:
+    target_alt: float | None = None
+    pad_request: str | None = None          # "takeoff" | "land" | None
+
+
+@dataclass(frozen=True)
+class PadState:
+    holder: str | None = None
+    holder_kind: str | None = None
+    queue: tuple[tuple[str, str, float], ...] = ()     # (drone, kind, t_requested)
+    served: frozenset = frozenset()                    # (drone, kind) done while the request is still standing
+    holder_since: float | None = None
+
+
+@dataclass(frozen=True)
+class Conflict:
+    a: str
+    b: str
+    horiz_m: float
+    vert_m: float
+    predicted: bool
+    yielder: str | None
+
+
+@dataclass(frozen=True)
+class DeconflictionResult:
+    pad: PadState = field(default_factory=PadState)
+    pad_grants: frozenset = frozenset()
+    vertical_ok: dict = field(default_factory=dict)
+    vertical_blocker: dict = field(default_factory=dict)
+    holds: dict = field(default_factory=dict)            # drone -> reason
+    conflicts: tuple = ()
+    warnings: tuple = ()
+    events: tuple = ()                                   # Events for the session log (conflicts.jsonl + events)
+
+
+# ---------------------------------------------------------------------------------------------- geometry
+def horiz(a, b) -> float:
+    return math.hypot(a.x - b.x, a.y - b.y)
+
+
+def predict(t, dt: float):
+    """Track position after dt seconds at constant velocity (alt never below 0)."""
+    if dt <= 0:
+        return t
+    return replace(t, x=t.x + t.vx * dt, y=t.y + t.vy * dt, alt=max(0.0, t.alt + t.vz_up * dt))
+
+
+def stale_reduction(t) -> float:
+    """Metres a stale track's horizontal distance is reduced by (conservative inflation)."""
+    age = t.pos_age_s
+    if age is None or math.isinf(age):
+        return STALE_MAX_M
+    if age <= STALE_POS_S:
+        return 0.0
+    return min(age * STALE_SPEED_MPS, STALE_MAX_M)
+
+
+def in_pad_zone(t, pad_xy, s) -> bool:
+    if t is None or not t.airborne or pad_xy is None:
+        return False
+    return math.hypot(t.x - pad_xy[0], t.y - pad_xy[1]) <= s["pad_radius_m"] and t.alt < s["pad_clear_alt_m"]
+
+
+def vertical_move_permitted(mover, target_alt: float, others: Iterable, s, *, lookahead_s: float = 0.0
+                            ) -> tuple[bool, str | None]:
+    """May `mover` move vertically from its altitude to target_alt now? (ok, blocker id)."""
+    lo = min(mover.alt, target_alt) - s["sep_vertical_m"]
+    hi = max(mover.alt, target_alt) + s["sep_vertical_m"]
+    clear = s["descent_clearance_m"]
+    for o in others:
+        if o is None or o.drone_id == mover.drone_id or not o.airborne:
+            continue
+        cands = [o] + ([predict(o, lookahead_s)] if lookahead_s > 0 else [])
+        red = stale_reduction(o)
+        for p in cands:
+            if lo <= p.alt <= hi and horiz(mover, p) - red < clear:
+                return False, o.drone_id
+    return True, None
+
+
+def _pair_metrics(a, b, dt: float) -> tuple[float, float]:
+    pa, pb = predict(a, dt), predict(b, dt)
+    return horiz(pa, pb), abs(pa.alt - pb.alt)
+
+
+def find_conflicts(tracks: dict, s, now: float = 0.0) -> list[Conflict]:
+    """Pairwise separation conflicts among airborne tracks, now or at the look-ahead (yielder not chosen)."""
+    ids = sorted(i for i, t in tracks.items() if t is not None and t.airborne)
+    out = []
+    sh, sv, la = s["sep_horizontal_m"], s["sep_vertical_m"], s["sep_lookahead_s"]
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            ta, tb = tracks[a], tracks[b]
+            h, v = horiz(ta, tb), abs(ta.alt - tb.alt)
+            if h < sh and v < sv:
+                out.append(Conflict(a, b, h, v, False, None))
+                continue
+            if la > 0:
+                ph, pv = _pair_metrics(ta, tb, la)
+                if ph < sh and pv < sv:
+                    out.append(Conflict(a, b, h, v, True, None))
+    return out
+
+
+def can_yield(t, gcs_commanded: dict | None = None) -> bool:
+    """A drone can be told to hold unless it is the pilot's, not commandable, or in an FC-initiated
+    RTL/LAND/AUTO. A GCS-commanded LAND (sequenced landing) can yield (review fix #1.1)."""
+    if t is None or not t.commandable:
+        return False
+    if t.mode in FC_MODES_NO_YIELD:
+        return t.mode == "LAND" and (gcs_commanded or {}).get(t.drone_id) == "LAND"
+    return True
+
+
+def priority_rank(t, pad_holder: str | None, order: tuple = ()) -> int:
+    """0 = highest (scout), 1 = pad holder, then delivery drones in config order."""
+    if t.role == "scout":
+        return 0
+    if t.drone_id == pad_holder:
+        return 1
+    return 2 + (order.index(t.drone_id) if t.drone_id in order else len(order))
+
+
+def choose_yielder(a, b, pad_holder: str | None, *, gcs_commanded: dict | None = None, order: tuple = ()
+                   ) -> str | None:
+    """Lower-priority drone that can yield; the other one if it cannot (never the scout); None if neither."""
+    lo, hi = sorted((a, b), key=lambda t: priority_rank(t, pad_holder, order), reverse=True)
+    for t in (lo, hi):
+        if t.role != "scout" and can_yield(t, gcs_commanded):
+            return t.drone_id
+    return None
+
+
+# ---------------------------------------------------------------------------------------------- pad queue
+def _queue_order(queue, tracks, batt):
+    def key(e):
+        did, kind, t_req = e
+        tr = tracks.get(did)
+        if kind == "land":
+            return (0, tr.alt if tr is not None else math.inf, (batt or {}).get(did, 100), t_req)
+        return (1, 0.0, 0, t_req)
+    return tuple(sorted(queue, key=key))
+
+
+def pad_step(pad: PadState, requests: dict, tracks: dict, landed: set, now: float, s, *,
+             targets: dict | None = None, pad_xy=None, lookahead_s: float = 0.0, rtl_inbound: bool = False,
+             lost: Iterable = (), batt: dict | None = None) -> PadState:
+    """One pad-queue update. requests: drone -> "takeoff"|"land"; landed: disarmed drones; targets: drone ->
+    target alt; rtl_inbound: an FC-driven RTL arrival is near the pad (no grant)."""
+    targets = targets or {}
+    lost = set(lost)
+    holder, kind, since = pad.holder, pad.holder_kind, pad.holder_since
+    served = {(d, k) for d, k in pad.served if requests.get(d) == k}
+    if holder is not None:
+        tr = tracks.get(holder)
+        release = requests.get(holder) != kind or holder in lost
+        if not release and kind == "takeoff" and tr is not None and pad_xy is not None:
+            out_r = math.hypot(tr.x - pad_xy[0], tr.y - pad_xy[1]) > s["pad_radius_m"]
+            release = tr.alt >= s["pad_clear_alt_m"] or (tr.airborne and out_r)
+        if not release and kind == "land":
+            release = holder in landed
+        if release:
+            if requests.get(holder) == kind:
+                served.add((holder, kind))
+            holder, kind, since = None, None, None
+    queue = [e for e in pad.queue if requests.get(e[0]) == e[1] and e[0] not in lost]
+    queued = {e[0] for e in queue}
+    for did, k in sorted(requests.items()):
+        if k is None or did == holder or did in queued or (did, k) in served or did in lost:
+            continue
+        queue.append((did, k, now))
+    queue = list(_queue_order(queue, tracks, batt))
+    if holder is None and queue:
+        did, k, _ = queue[0]
+        tr = tracks.get(did)
+        others = [t for i, t in tracks.items() if i != did and t is not None]
+        zone_busy = any(in_pad_zone(t, pad_xy, s) for t in others)
+        target = targets.get(did, 0.0 if k == "land" else s["pad_clear_alt_m"])
+        if tr is not None and not zone_busy and not rtl_inbound:
+            ok, _ = vertical_move_permitted(tr, target, others, s, lookahead_s=lookahead_s)
+            if ok:
+                holder, kind, since = did, k, now
+                queue.pop(0)
+    return PadState(holder=holder, holder_kind=kind, queue=tuple(queue), served=frozenset(served),
+                    holder_since=since)
+
+
+def rtl_inbound(tracks: dict, pad_xy, s, hovering: set, exclude: str | None = None) -> str | None:
+    """An airborne drone in RTL that is not yet RTL-hovering and is within descent_clearance + 30 m of the pad."""
+    if pad_xy is None:
+        return None
+    r = s["descent_clearance_m"] + RTL_INBOUND_EXTRA_M
+    for did, t in sorted(tracks.items()):
+        if t is None or did == exclude or not t.airborne or t.mode not in ("RTL", "SMART_RTL") or did in hovering:
+            continue
+        if math.hypot(t.x - pad_xy[0], t.y - pad_xy[1]) <= r:
+            return did
+    return None
+
+
+# ---------------------------------------------------------------------------------------------- monitor
+@dataclass
+class _Hold:
+    reason: str
+    kind: str                    # "sep" | "pad"
+    other: str
+    clear_since: float | None = None
+
+
+class DeconflictionMonitor:
+    def __init__(self, pad_xy, settings: dict, clock=None, order: tuple = ()):
+        self.pad_xy = pad_xy
+        self.s = dict(settings)
+        self.order = tuple(order)
+        self.pad = PadState()
+        self._holds: dict[str, _Hold] = {}
+        self._active: set[tuple[str, str]] = set()
+        self._stale_warned: set[str] = set()
+
+    def evaluate(self, tracks: dict, intents: dict, landed: set, now: float, *, mission_state: str | None = None,
+                 gcs_commanded: dict | None = None, hovering: set | frozenset = frozenset(),
+                 lost: Iterable = (), batt: dict | None = None) -> DeconflictionResult:
+        s = self.s
+        la = s["sep_lookahead_s"]
+        events: list[Event] = []
+        warnings: list[str] = []
+        tracks = {k: v for k, v in tracks.items() if v is not None}
+        intents = {k: v for k, v in intents.items() if v is not None}
+        state = str(getattr(mission_state, "value", mission_state)) if mission_state is not None else None
+
+        for did, t in sorted(tracks.items()):
+            if t.airborne and stale_reduction(t) > 0:
+                warnings.append(f"{did}: position {t.pos_age_s:.1f} s old, treated as closer")
+                if did not in self._stale_warned:
+                    self._stale_warned.add(did)
+                    events.append(Event("WARNING", "deconfliction", f"{did}: stale position, clearance inflated",
+                                        {"drone": did, "pos_age_s": t.pos_age_s}))
+            else:
+                self._stale_warned.discard(did)
+
+        # ---------------------------------------------------------------- pad queue
+        if state == "EMERGENCY":                     # LAND in place, pad bypassed
+            self.pad = PadState()
+        else:
+            requests = {d: i.pad_request for d, i in intents.items() if i.pad_request}
+            targets = {d: (i.target_alt if i.target_alt is not None else 0.0) for d, i in intents.items()}
+            for d, k in requests.items():
+                if k == "land":
+                    targets[d] = 0.0
+            prev_holder = self.pad.holder
+            inbound = rtl_inbound(tracks, self.pad_xy, s, set(hovering))
+            self.pad = pad_step(self.pad, requests, tracks, set(landed), now, s, targets=targets,
+                                pad_xy=self.pad_xy, lookahead_s=la, rtl_inbound=inbound is not None,
+                                lost=lost, batt=batt)
+            if inbound is not None and self.pad.queue and self.pad.holder is None:
+                warnings.append(f"pad grant waits: {inbound} returning (RTL) near the pad")
+            if self.pad.holder != prev_holder:
+                if prev_holder is not None:
+                    events.append(Event("INFO", "pad", f"pad released by {prev_holder}", {"drone": prev_holder}))
+                if self.pad.holder is not None:
+                    events.append(Event("INFO", "pad", f"pad granted to {self.pad.holder} ({self.pad.holder_kind})",
+                                        {"drone": self.pad.holder, "kind": self.pad.holder_kind}))
+        holder = self.pad.holder
+        grants = frozenset({holder}) if holder else frozenset()
+
+        # ---------------------------------------------------------------- vertical permission per intent
+        vok: dict[str, bool] = {}
+        vblock: dict[str, str] = {}
+        for did, it in intents.items():
+            t = tracks.get(did)
+            target = 0.0 if it.pad_request == "land" else it.target_alt
+            if t is None or target is None:
+                continue
+            ok, blk = vertical_move_permitted(t, target, tracks.values(), s, lookahead_s=la)
+            vok[did] = ok
+            if blk:
+                vblock[did] = blk
+
+        # ---------------------------------------------------------------- pad column (holder in vertical transit)
+        pad_denied: dict[str, str] = {}
+        if holder is not None and state != "EMERGENCY":
+            t = tracks.get(holder)
+            it = intents.get(holder)
+            if t is not None and it is not None:
+                target = 0.0 if self.pad.holder_kind == "land" else (it.target_alt or s["pad_clear_alt_m"])
+                transit = (self.pad.holder_kind == "land" and holder not in landed) or \
+                          (self.pad.holder_kind == "takeoff" and t.alt < target - 1.0)
+                if transit:
+                    ok, blk = vertical_move_permitted(t, target, tracks.values(), s, lookahead_s=la)
+                    if not ok:
+                        if t.role == "scout":
+                            warnings.append(f"pad column: {blk} near the scout's vertical path (scout has right of way)")
+                        else:
+                            pad_denied[holder] = blk
+
+        # ---------------------------------------------------------------- separation watchdog
+        raw = find_conflicts(tracks, s, now)
+        conflicts = []
+        recalling = state == "RECALLING"
+        for c in raw:
+            y = None if recalling or state == "EMERGENCY" else choose_yielder(
+                tracks[c.a], tracks[c.b], holder, gcs_commanded=gcs_commanded, order=self.order)
+            conflicts.append(replace(c, yielder=y))
+            if y is None:
+                warnings.append(f"separation {c.a}/{c.b}: {c.horiz_m:.1f} m / {c.vert_m:.1f} m, no drone can yield"
+                                + (" (recall: logged only)" if recalling else ""))
+        keys = {(c.a, c.b) for c in conflicts}
+        for c in conflicts:
+            if (c.a, c.b) not in self._active:
+                events.append(Event("WARNING", "deconfliction",
+                                    f"conflict {c.a}/{c.b}: {c.horiz_m:.1f} m horizontal, {c.vert_m:.1f} m vertical"
+                                    + (" (predicted)" if c.predicted else "") + (f", {c.yielder} holds" if c.yielder else ""),
+                                    {"kind": "conflict", "a": c.a, "b": c.b, "horiz_m": round(c.horiz_m, 2),
+                                     "vert_m": round(c.vert_m, 2), "predicted": c.predicted, "yielder": c.yielder}))
+        for k in self._active - keys:
+            events.append(Event("INFO", "deconfliction", f"conflict {k[0]}/{k[1]} cleared",
+                                {"kind": "conflict_end", "a": k[0], "b": k[1]}))
+        self._active = keys
+
+        # ---------------------------------------------------------------- holds with hysteresis
+        if state in ("RECALLING", "EMERGENCY"):
+            sep_holds = {}
+        else:
+            sep_holds = {c.yielder: (c.b if c.yielder == c.a else c.a) for c in conflicts if c.yielder}
+        if state == "EMERGENCY":
+            pad_denied = {}
+        for did, other in sep_holds.items():
+            h = self._holds.get(did)
+            if h is None:
+                self._holds[did] = _Hold(f"separation with {other}", "sep", other)
+                events.append(self._hold_event(did, "start", f"separation with {other}"))
+            else:
+                h.clear_since = None
+        for did, blk in pad_denied.items():
+            h = self._holds.get(did)
+            if h is None:
+                self._holds[did] = _Hold(f"pad column: {blk}", "pad", blk)
+                events.append(self._hold_event(did, "start", f"pad column: {blk}"))
+            else:
+                h.clear_since = None
+        for did in list(self._holds):
+            h = self._holds[did]
+            if did in sep_holds or did in pad_denied:
+                continue
+            if state in ("RECALLING", "EMERGENCY") and h.kind == "sep":
+                del self._holds[did]
+                events.append(self._hold_event(did, "end", h.reason + " (recall/abort)"))
+                continue
+            t, o = tracks.get(did), tracks.get(h.other)
+            if h.kind == "sep":
+                clear = t is None or o is None or not o.airborne or not t.airborne or \
+                    horiz(t, o) >= 1.2 * s["sep_horizontal_m"] or abs(t.alt - o.alt) >= s["sep_vertical_m"] + 1.0
+            else:
+                clear = True                 # pad-column permission granted again this evaluation
+            if not clear:
+                h.clear_since = None
+                continue
+            if h.clear_since is None:
+                h.clear_since = now
+            if now - h.clear_since >= s["hold_release_s"]:
+                del self._holds[did]
+                events.append(self._hold_event(did, "end", h.reason))
+        holds = {d: h.reason for d, h in self._holds.items()}
+        return DeconflictionResult(pad=self.pad, pad_grants=grants, vertical_ok=vok, vertical_blocker=vblock,
+                                   holds=holds, conflicts=tuple(conflicts), warnings=tuple(warnings),
+                                   events=tuple(events))
+
+    @staticmethod
+    def _hold_event(did: str, which: str, reason: str) -> Event:
+        lvl = "WARNING" if which == "start" else "INFO"
+        msg = f"{did} HOLD: {reason}" if which == "start" else f"{did} hold released ({reason})"
+        return Event(lvl, "deconfliction", msg, {"kind": f"hold_{which}", "drone": did, "reason": reason})

@@ -95,7 +95,17 @@ class SessionLog:
         self._q.put(("stop", None, None))
         self._thread.join(timeout=5.0)
 
-    # later groups (G5): tracks.csv, board_history.jsonl, deliveries.jsonl, drop_accuracy.csv; G3: conflicts.jsonl
+    def conflict(self, c) -> dict:
+        """One deconfliction record (new conflict, hold start/end, pad grant) -> conflicts.jsonl."""
+        rec = {"t_wall": _wall(), **(dict(c) if isinstance(c, dict) else {"record": c})}
+        self._q.put(("jsonl", "conflicts.jsonl", rec))
+        return rec
+
+    def touch(self, name: str) -> None:
+        """Create an (empty) file now, so the session shows it even if nothing is ever logged there."""
+        self._q.put(("touch", name, None))
+
+    # later groups (G5): tracks.csv, board_history.jsonl, deliveries.jsonl, drop_accuracy.csv
     def track(self, drone_id, snap, phase):
         raise NotImplementedError("session tracks arrive in G5")
 
@@ -104,9 +114,6 @@ class SessionLog:
 
     def delivery(self, rec):
         raise NotImplementedError("delivery log arrives in G5")
-
-    def conflict(self, c):
-        raise NotImplementedError("conflict log arrives in G3")
 
     def drop_accuracy(self, row):
         raise NotImplementedError("drop accuracy log arrives in G5")
@@ -134,6 +141,8 @@ class SessionLog:
                     self._write_line(handles, name, obj)
                 elif kind == "json":
                     self._write_doc(name, obj)
+                elif kind == "touch":
+                    self._write_line(handles, name, None)
                 elif kind == "barrier":
                     self._flush(handles)
                     obj.set()
@@ -156,7 +165,8 @@ class SessionLog:
             if fh is None:
                 fh = open(Path(self.path) / name, "a", encoding="utf-8", newline="\n")
                 handles[name] = fh
-            fh.write(json.dumps(rec, default=_jsonable) + "\n")
+            if rec is not None:
+                fh.write(json.dumps(rec, default=_jsonable) + "\n")
         except OSError as e:
             handles.pop(name, None)
             self._fail(name, e)

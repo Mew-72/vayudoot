@@ -1,0 +1,25 @@
+{
+  "verdict": "CHANGES_REQUESTED",
+  "findings": [
+    {"id": 1, "severity": "HIGH", "title": "Pad-column landings/takeoffs only permission-checked at grant; FC-driven RTL arrivals and RTL_ALL can cross layers at co-located homes", "sections": ["13", "14", "15"]},
+    {"id": 2, "severity": "MEDIUM", "title": "survivor_msg.build uses wrong debug_float_array_encode argument order (real: time_usec, name, array_id, data)", "sections": ["16"]},
+    {"id": 3, "severity": "MEDIUM", "title": "test_offline_assets attribute rule fails on vendored leaflet.js (href=\"https://leafletjs.com\")", "sections": ["23"]},
+    {"id": 4, "severity": "MEDIUM", "title": "Missing cross-check min_layer_gap_m > sep_vertical_m; allowed values deadlock sequenced landing", "sections": ["10", "15"]},
+    {"id": 5, "severity": "MEDIUM", "title": "drop_id derived from kits_used collides after a no-release attempt and wedges DROPPING; step-0 rule incomplete", "sections": ["8", "19"]},
+    {"id": 6, "severity": "MEDIUM", "title": "G1/G2 depend on PublishedState/Orchestrator/SessionLog delivered in G3", "sections": ["23", "27"]},
+    {"id": 7, "severity": "MEDIUM", "title": "DeliveryManager/NullDeliveryManager contract incomplete (health, start_t, capable_ids, factory/creation time)", "sections": ["13", "18", "19"]},
+    {"id": 8, "severity": "MEDIUM", "title": "SYSID_MISMATCH fatal even in flight makes an airborne drone uncommandable", "sections": ["6", "26"]},
+    {"id": 9, "severity": "MEDIUM", "title": "Board reset and report gating by mission state unspecified; pre-Start/leftover reports get delivered", "sections": ["13", "16", "17"]},
+    {"id": 10, "severity": "MEDIUM", "title": "3-instance SITL shares eeprom.bin without --use-dir", "sections": ["16", "25", "28"]},
+    {"id": 11, "severity": "NIT", "title": "Lock-ordering statement contradicts RPC design", "sections": ["4"]},
+    {"id": 12, "severity": "NIT", "title": "UNICAST bit attributed to 4.7; it is 4.8-dev only", "sections": ["12", "16", "28"]},
+    {"id": 13, "severity": "NIT", "title": "Order param alias candidates by param_error_capable to shorten Prepare on <=4.6", "sections": ["12"]},
+    {"id": 14, "severity": "NIT", "title": "Operator-API 3 s timeout outcome unspecified", "sections": ["4", "13", "23"]},
+    {"id": 15, "severity": "NIT", "title": "Request size limit mechanism (JSON 64 KB vs multipart 5 MB)", "sections": ["23"]},
+    {"id": 16, "severity": "NIT", "title": "Warn that rtl_auto_land=true makes recall landings unsequenced", "sections": ["10"]},
+    {"id": 17, "severity": "NIT", "title": "Validation rules for companion_compid and companion_config.json", "sections": ["5", "24"]},
+    {"id": 18, "severity": "NIT", "title": "Prepare home-aware re-plan failure path", "sections": ["13"]},
+    {"id": 19, "severity": "NIT", "title": "check_forwarding.py needs the GCS stopped (exclusive COM port)", "sections": ["16"]}
+  ],
+  "reviewDoc": "d:/rescue_demo_pack/.agents/tasks/rescueswarm-gcs/design-review.md"
+}
