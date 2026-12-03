@@ -12,8 +12,8 @@ out"), never absence. On silent firmware (<= 4.6) a timeout counts as absent and
 
 prepare_drone order: state checks -> probe/resolve -> forwarding (scout) -> params (read back) -> fence upload
 (type 1, count verified) -> survey mission (scout, type 0, count verified) -> servo hold verify (delivery) ->
-companion (scout, last, after the stream rates are written). The first fail in forwarding/params/uploads skips
-the remaining steps. Ready only when every item on every drone is pass or warn.
+companion (scout, last, after the stream rates are written). Failed initial state checks, forwarding, parameters or uploads
+skip the remaining steps. Ready only when every item on every drone is pass or warn.
 """
 from __future__ import annotations
 
@@ -397,8 +397,9 @@ def prepare_drone(link, drone, settings: dict, plan, *, gcs_sysid: int = 255,
     try:
         state = check_state(link.snapshot(), drone, settings, plan, include_companion=False)
         pr.add(*state)
-        if state[0].status == "fail":                       # no usable link: nothing can be written
-            pr.skip_rest("skipped: link check failed")
+        failed_checks = [item.label for item in state if item.status == "fail"]
+        if failed_checks:
+            pr.skip_rest("skipped: failed state checks: " + ", ".join(failed_checks))
             return pr.done(), before
         cap = link.probe_param_errors()
         if cap is None:
