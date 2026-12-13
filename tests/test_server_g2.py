@@ -78,7 +78,9 @@ def test_load_requires_file_and_size_limit(env):
     r = c.post("/api/mission/load", headers=H, data={}, content_type="multipart/form-data")
     assert r.status_code == 400 and r.get_json()["error"] == "NO_FILE"
     r = upload(c, "big.geojson", data=b" " * (5 * 1024 * 1024 + 10))
-    assert r.status_code == 400 and r.get_json()["error"] == "FILE_TOO_LARGE"
+    # Werkzeug spools this large multipart request to a temporary file.
+    with r.request.input_stream:
+        assert r.status_code == 400 and r.get_json()["error"] == "FILE_TOO_LARGE"
 
 
 def test_settings_get(env):

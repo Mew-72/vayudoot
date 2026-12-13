@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import dataclasses
+from contextlib import ExitStack
 import socket
+import threading
 import time
 from pathlib import Path
 
@@ -22,12 +24,19 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 BASE_HOME = (-35.363261, 149.165230)
 
 
+def free_udp_ports(count: int) -> list[int]:
+    # Hold earlier binds until the whole fleet has distinct port numbers.
+    with ExitStack() as stack:
+        ports = []
+        for _ in range(count):
+            sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            sock.bind(("127.0.0.1", 0))
+            ports.append(sock.getsockname()[1])
+        return ports
+
+
 def free_udp_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+    return free_udp_ports(1)[0]
 
 
 def wait_for(pred, timeout: float = 5.0, interval: float = 0.05) -> bool:
@@ -89,7 +98,7 @@ def fake_fleet():
     started = []
 
     def make(n: int = 3, time_scale: float = 1.0, **fake_kw):
-        ports = [free_udp_port() for _ in range(n)]
+        ports = free_udp_ports(n)
         cfg = fakes_config(ports)
         cfg = dataclasses.replace(cfg, drones=cfg.drones[:n])
         fakes = []
@@ -118,3 +127,25 @@ def fleet(fake_fleet):
         yield fl
     finally:
         fl.close()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def check_worker_cleanup():
+    """Catch leaked workers after all test fixtures have torn down in CI."""
+    if not os.environ.get("CHECK_TEST_WORKERS"):
+        yield
+        return
+
+    import psutil
+
+    process = psutil.Process()
+    initial_threads = set(threading.enumerate())
+    initial_children = set(process.children(recursive=True))
+    yield
+
+    def survivors():
+        threads = [t.name for t in threading.enumerate() if t not in initial_threads]
+        children = [p.pid for p in process.children(recursive=True) if p not in initial_children]
+        return threads, children
+
+    assert wait_for(lambda: survivors() == ([], []), timeout=3), survivors()

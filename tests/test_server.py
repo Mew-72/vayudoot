@@ -51,14 +51,14 @@ def test_state_schema_and_no_store(client):
 
 
 def test_index_served(client):
-    r = client.get("/")
-    assert r.status_code == 200 and b"RescueSwarm GCS" in r.data and r.mimetype == "text/html"
+    with client.get("/") as r:
+        assert r.status_code == 200 and b"RescueSwarm GCS" in r.data and r.mimetype == "text/html"
 
 
 def test_cached_tile_served(client):
-    r = client.get("/tiles/16/59922/39658")
-    assert r.status_code == 200 and r.data == b"\xff\xd8cached-jpeg" and r.mimetype == "image/jpeg"
-    assert "max-age=86400" in r.headers["Cache-Control"] and "X-Tile-Fallback" not in r.headers
+    with client.get("/tiles/16/59922/39658") as r:
+        assert r.status_code == 200 and r.data == b"\xff\xd8cached-jpeg" and r.mimetype == "image/jpeg"
+        assert "max-age=86400" in r.headers["Cache-Control"] and "X-Tile-Fallback" not in r.headers
 
 
 def test_missing_tile_falls_back_to_grid(client):

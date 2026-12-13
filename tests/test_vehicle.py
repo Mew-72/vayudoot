@@ -195,12 +195,16 @@ def test_mission_upload_and_count(links, stoppers):
 
 def test_param_set_and_get_timeout(links, stoppers):
     port = free_udp_port()
-    stoppers.append(FakeAutopilot(1, port).start())
+    fake = FakeAutopilot(1, port, fw="4.6", drop_param_replies=1).start()
+    stoppers.append(fake)
     link = links(_scout_on_port(port))
     assert link.wait_connected(5.0)
     assert link.set_param("FENCE_ALT_MAX", 40.0) is True
-    r = link.get_param("RTL_ALT", timeout=0.3, retries=0)        # G1 fake has no param store: no reply
+    r = link.get_param("RTL_ALT", timeout=0.3, retries=0)
     assert r.status == "timeout" and r.value is None
+    assert fake.drop_param_replies == 0
+    recovered = link.get_param("RTL_ALT")
+    assert recovered.status == "ok" and recovered.value == fake.params["RTL_ALT"]
     assert link.probe_param_errors() is False and link.param_error_capable is False
 
 

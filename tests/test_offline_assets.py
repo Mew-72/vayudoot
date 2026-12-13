@@ -74,10 +74,10 @@ def test_every_static_file_uses_only_allowed_url_strings():
 
 
 def test_served_index_and_referenced_assets_are_local(client):
-    r = client.get("/")
-    assert r.status_code == 200
-    html = r.get_data(as_text=True)
-    assert URL_RE.findall(html) == []
+    with client.get("/") as r:
+        assert r.status_code == 200
+        html = r.get_data(as_text=True)
+        assert URL_RE.findall(html) == []
     parser = _Refs()
     parser.feed(html)
     assert parser.refs, "index.html references no assets?"
@@ -85,14 +85,16 @@ def test_served_index_and_referenced_assets_are_local(client):
                                 "/static/vendor/leaflet-1.9.4/leaflet.js", "/static/app.js"}
     for ref in parser.refs:
         assert ref.startswith("/static/") and not ref.startswith("//")
-        resp = client.get(ref)
-        assert resp.status_code == 200, ref
-        extra = _urls(ref, resp.get_data(as_text=True)) - ALLOWED_URL_STRINGS
-        assert extra == set(), (ref, extra)
+        with client.get(ref) as resp:
+            assert resp.status_code == 200, ref
+            extra = _urls(ref, resp.get_data(as_text=True)) - ALLOWED_URL_STRINGS
+            assert extra == set(), (ref, extra)
     # the CSS references images by relative path only, and they are served
-    css = client.get("/static/vendor/leaflet-1.9.4/leaflet.css").get_data(as_text=True)
+    with client.get("/static/vendor/leaflet-1.9.4/leaflet.css") as resp:
+        css = resp.get_data(as_text=True)
     for img in set(re.findall(r"url\((images/[^)]+)\)", css)):
-        assert client.get("/static/vendor/leaflet-1.9.4/" + img).status_code == 200, img
+        with client.get("/static/vendor/leaflet-1.9.4/" + img) as resp:
+            assert resp.status_code == 200, img
 
 
 @pytest.mark.parametrize("name", OWN_FILES)
