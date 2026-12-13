@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 from contextlib import ExitStack
 import socket
+import threading
 import time
 from pathlib import Path
 
@@ -126,3 +127,25 @@ def fleet(fake_fleet):
         yield fl
     finally:
         fl.close()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def check_worker_cleanup():
+    """Catch leaked workers after all test fixtures have torn down in CI."""
+    if not os.environ.get("CHECK_TEST_WORKERS"):
+        yield
+        return
+
+    import psutil
+
+    process = psutil.Process()
+    initial_threads = set(threading.enumerate())
+    initial_children = set(process.children(recursive=True))
+    yield
+
+    def survivors():
+        threads = [t.name for t in threading.enumerate() if t not in initial_threads]
+        children = [p.pid for p in process.children(recursive=True) if p not in initial_children]
+        return threads, children
+
+    assert wait_for(lambda: survivors() == ([], []), timeout=3), survivors()
