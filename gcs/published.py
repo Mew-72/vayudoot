@@ -61,3 +61,4 @@ class PublishedState:
     allowed_actions: tuple = ()
     settings: dict = field(default_factory=dict)  # copy of the current settings values (G2)
     session_dir: str | None = None              # current session folder (G2)
+    placement: dict = field(default_factory=dict)

@@ -469,6 +469,13 @@ def validate_plan(areas: Areas, scout: ScoutPlan, homes_ll: dict | None, pad_ll,
     return make_report(E, W)
 
 
+def pad_center(areas: Areas, homes: dict) -> tuple:
+    if not homes:
+        return None, None
+    ll = tuple(sum(h[i] for h in homes.values()) / len(homes) for i in (0, 1))
+    return ll, areas.frame.to_xy(*ll)
+
+
 def build_plan(mission, settings: dict, cam: CameraSpec, homes_ll: dict | None, *, scout_id: str = "scout"
                ) -> MissionPlan:
     """Areas + scout survey + router + validation. homes_ll=None before Prepare (no pad/home checks).
@@ -481,11 +488,8 @@ def build_plan(mission, settings: dict, cam: CameraSpec, homes_ll: dict | None, 
         home = tuple(mission.home_ll)
     scout = plan_scout(areas, settings[drone_key(scout_id, "cruise_alt_m")], settings["scout_speed_mps"], cam,
                        settings["overlap_side"], settings["overlap_forward"], settings["sweep_angle_deg"], home)
-    pad_ll = pad_xy = None
     homes = {k: tuple(v[:2]) for k, v in (homes_ll or {}).items() if v is not None}
-    if homes:
-        pad_ll = (sum(h[0] for h in homes.values()) / len(homes), sum(h[1] for h in homes.values()) / len(homes))
-        pad_xy = areas.frame.to_xy(*pad_ll)
+    pad_ll, pad_xy = pad_center(areas, homes)
     router = Router(areas.safe, areas.frame, areas.fence)
     validation = validate_plan(areas, scout, homes, pad_ll, settings)
     return MissionPlan(areas=areas, scout=scout, pad_ll=pad_ll, pad_xy=pad_xy, homes_ll=homes, router=router,

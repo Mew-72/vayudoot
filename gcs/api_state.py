@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from gcs.diagnostics import summary
 from gcs.published import PublishedState
 from gcs.vehicle import LinkStatus, VehicleState
 
@@ -38,9 +39,9 @@ def drone_warnings(d, s: VehicleState | None) -> list[str]:
     elif st == LinkStatus.CONNECTING:
         w.append("waiting for heartbeat")
     elif st == LinkStatus.LOST:
-        w.append(f"LINK LOST ({s.link_age_s:.0f} s)")
+        w.append("LINK LOST" if s.link_age_s is None else f"LINK LOST ({s.link_age_s:.0f} s)")
     elif st == LinkStatus.STALE:
-        w.append(f"link stale ({s.link_age_s:.1f} s)")
+        w.append("link stale" if s.link_age_s is None else f"link stale ({s.link_age_s:.1f} s)")
     if st in (LinkStatus.OK, LinkStatus.STALE):
         if s.gps_fix < MIN_FIX:
             w.append(f"no 3D GPS fix (fix {s.gps_fix})")
@@ -57,6 +58,7 @@ def drone_warnings(d, s: VehicleState | None) -> list[str]:
 
 def drone_section(d, pub: PublishedState, videos: dict | None) -> dict:
     s: VehicleState | None = pub.snaps.get(d.id)
+    checklist = pub.checklists.get(d.id)
     status = s.link_status.value if s else LinkStatus.CONNECTING.value
     trail = [[_r(a, 7), _r(b, 7)] for a, b in pub.trails.get(d.id, ())]
     video = (videos or {}).get(d.id)
@@ -88,7 +90,8 @@ def drone_section(d, pub: PublishedState, videos: dict | None) -> dict:
         "hold": None,
         "kits": {"total": d.kit_capacity, "left": d.kit_capacity},
         "job": None, "queue": [],
-        "warnings": drone_warnings(d, s), "trail": trail, "checklist": [],
+        "warnings": drone_warnings(d, s), "trail": trail,
+        "checklist": [i.to_dict() for i in checklist.items] if checklist else [],
         "video": vid,
     }
 
@@ -165,6 +168,7 @@ def build(pub: PublishedState, cfg, videos: dict | None = None) -> dict[str, Any
         "mission": mission_section(pub),
         "plan": plan_section(pub),
         "drones": drones,
+        "diagnostics": {**summary(pub.checklists), "placement": pub.placement},
         "survivors": [],
         "deliveries": list(pub.deliveries),
         "pad": {"holder": None, "holder_kind": None, "queue": []},

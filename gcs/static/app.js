@@ -106,13 +106,8 @@
   }
 
   // ------------------------------------------------------------------ plan: boundaries, path, estimates
-  function padRadius() {
-    var v = settingsDoc && settingsDoc.values && settingsDoc.values.pad_radius_m;
-    return typeof v === "number" ? v : 4;
-  }
-
-  function drawPlan(p) {
-    var key = JSON.stringify([p.boundary, p.fence, p.safe, p.scout_path, p.pad, padRadius()]);
+  function drawPlan(p, corners) {
+    var key = JSON.stringify([p.boundary, p.fence, p.safe, p.scout_path, corners]);
     if (key === planKey || !planLayer) { return; }
     planKey = key;
     planLayer.clearLayers();
@@ -128,8 +123,9 @@
     if (p.scout_path.length) {
       L.polyline(p.scout_path, { color: COLORS.path, weight: 2, opacity: 0.9, interactive: false }).addTo(planLayer);
     }
-    if (p.pad) {
-      L.circle(p.pad, { radius: padRadius(), color: COLORS.pad, weight: 2, fill: false, interactive: false }).addTo(planLayer);
+    if (corners && corners.length === 4) {
+      L.polygon(corners, { className: "placement-square", color: COLORS.pad, weight: 2,
+        fillOpacity: 0.16, interactive: false }).addTo(planLayer);
     }
     var bkey = JSON.stringify(p.boundary);
     if (p.boundary.length && bkey !== fitKey) {
@@ -516,6 +512,106 @@
     }
   }
 
+  var refresh = document.getElementById("btn-diagnostics");
+  var diagnosticError = document.getElementById("diagnostic-error");
+  var diagnosticBusy = false;
+  var diagnosticLabels = { pass: "PASS", warn: "WARNING", fail: "FAIL", pending: "PENDING" };
+
+  refresh.addEventListener("click", function () {
+    diagnosticBusy = true;
+    refresh.disabled = true;
+    refresh.textContent = "Checking…";
+    diagnosticError.textContent = "";
+    post("/api/preflight/diagnostics", {}).then(function (res) {
+      if (res.status === 202) {
+        setStatus("Diagnostics queued. See the operator log.", false);
+      } else if (res.status !== 200 || !res.body.diagnostics) {
+        diagnosticError.textContent = failText(res);
+      }
+    }).catch(function () {
+      diagnosticError.textContent = "Refresh failed. Check the GCS connection.";
+    }).finally(function () {
+      diagnosticBusy = false;
+      refresh.textContent = "Refresh diagnostics";
+    });
+  });
+
+  function badge(status) {
+    return el("strong", "check-status " + status, diagnosticLabels[status]);
+  }
+
+  var placement = document.getElementById("placement");
+  var savingPlacement = false;
+  placement.addEventListener("change", function () {
+    savingPlacement = true;
+    placement.disabled = true;
+    diagnosticError.textContent = "";
+    post("/api/preflight/placement", { run_id: placement.dataset.run, confirmed: placement.checked })
+      .then(function (res) {
+        if (res.status === 202) { setStatus("Placement check queued.", false); }
+        else if (res.status !== 200) { diagnosticError.textContent = failText(res); }
+      }).catch(function () {
+        diagnosticError.textContent = "Could not save the placement check.";
+      }).finally(function () { savingPlacement = false; });
+  });
+
+  function updatePlacement(pad) {
+    var status = document.getElementById("placement-status");
+    placement.disabled = !pad.run_id || savingPlacement || diagnosticBusy;
+    placement.dataset.run = pad.run_id || "";
+    if (!savingPlacement) { placement.checked = !!pad.confirmed; }
+    status.textContent = pad.confirmed ? "CONFIRMED" : "PENDING";
+    status.className = "check-status" + (pad.confirmed ? " pass" : "");
+    var sources = { estimated: "Center estimated from homes", fixed: "Configured center", unknown: "Center unavailable" };
+    document.getElementById("pad-reference").textContent = pad.run_id
+      ? pad.side_ft + " × " + pad.side_ft + " ft · " + sources[pad.source] + " · " + pad.bearing + "°"
+      : "Refresh diagnostics to check placement.";
+  }
+
+  function updateDiagnostics(state) {
+    var report = state.diagnostics || { status: "pending", counts: {} };
+    updatePlacement(report.placement || {});
+    var loaded = ["LOADED", "READY"].indexOf(state.mission.state) >= 0;
+    refresh.disabled = diagnosticBusy || !loaded;
+    var summary = document.getElementById("diagnostic-summary");
+    var counts = report.counts;
+    var text = loaded ? "Refresh to check this configuration." : "Load a mission to begin.";
+    if (report.status !== "pending") {
+      text = "Telemetry · " + (counts.pass || 0) + " passed · " + (counts.warn || 0)
+        + (counts.warn === 1 ? " warning · " : " warnings · ") + (counts.fail || 0) + " failed";
+    }
+    if (summary.textContent !== diagnosticLabels[report.status] + text) {
+      summary.replaceChildren(badge(report.status), el("span", null, text));
+    }
+    var panel = document.getElementById("checklists");
+    state.drones.forEach(function (d, index) {
+      var items = d.checklist || [];
+      var status = ["fail", "pending", "warn", "pass"].find(function (key) {
+        return items.some(function (i) { return i.status === key; });
+      }) || "pending";
+      var group = panel.children[index];
+      if (!group) {
+        group = el("details", "check-group");
+        group.append(el("summary"), el("ul"));
+        panel.appendChild(group);
+      }
+      var key = items.length ? JSON.stringify(items) : text;
+      if (group.dataset.key === key) { return; }
+      group.dataset.key = key;
+      var heading = group.firstChild;
+      heading.replaceChildren(el("span", null, d.name), badge(status));
+      var rows = items.map(function (i) {
+        var row = el("li");
+        row.append(el("span", null, i.label), badge(i.status));
+        if (i.detail) { row.appendChild(el("small", "muted", i.detail)); }
+        return row;
+      });
+      if (!items.length) { rows.push(el("li", "muted", text)); }
+      group.lastChild.replaceChildren(...rows);
+      if (!items.length) { group.open = false; }
+    });
+  }
+
   function updateMission(m) {
     document.getElementById("mission-state").textContent = m.state;
     document.getElementById("mission-elapsed").textContent = mmss(m.elapsed_s);
@@ -557,15 +653,22 @@
       .then(function (state) {
         setGcsLink(true, "GCS connected");
         updateMission(state.mission);
+        updateDiagnostics(state);
         updateWarnings(state);
         updateFleet(state.drones);
-        drawPlan(state.plan);
+        drawPlan(state.plan, state.diagnostics && state.diagnostics.placement && state.diagnostics.placement.corners);
         renderPlanSummary(state);
         updateMap(state.drones);
         updateEvents(state);
         updateSettingsState(state);
       })
-      .catch(function () { setGcsLink(false, "GCS SERVER NOT RESPONDING"); })
+      .catch(function () {
+        refresh.disabled = true;
+        updatePlacement({});
+        document.getElementById("diagnostic-summary").replaceChildren(badge("pending"), "GCS unavailable");
+        document.getElementById("checklists").replaceChildren();
+        setGcsLink(false, "GCS SERVER NOT RESPONDING");
+      })
       .then(function () { setTimeout(poll, POLL_MS); });
   }
 

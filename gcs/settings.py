@@ -141,7 +141,15 @@ _GLOBAL = [
      "Predicted-conflict horizon."),
     ("hold_release_s", "Hold release", "Separation", "s", "float", 2.0, 0.5, 10, None,
      "Conflict must be clear this long before a held drone continues."),
-    ("pad_radius_m", "Pad radius", "Pad", "m", "float", 4.0, 2, 20, None,
+    ("pad_side_ft", "Marked square side", "Pad", "ft", "float", 12.0, 1, 100, None,
+     "Side length of the physical placement area for all drones."),
+    ("pad_bearing_deg", "Square edge bearing", "Pad", "deg", "float", 0, 0, 360, None,
+     "Clockwise from true north. Leave at zero for a north-aligned square."),
+    ("pad_lat", "Marked center latitude", "Pad", "deg", "float_or_null", None, -90, 90, None,
+     "Optional. Leave both coordinates blank to estimate the center from vehicle homes."),
+    ("pad_lon", "Marked center longitude", "Pad", "deg", "float_or_null", None, -180, 180, None,
+     "Optional. Enter both coordinates for a fixed placement reference."),
+    ("pad_radius_m", "Separation zone radius", "Pad", "m", "float", 4.0, 2, 20, None,
      "Pad zone radius: one drone at a time inside it below the pad clear height."),
     ("pad_clear_alt_m", "Pad clear height", "Pad", "m", "float", 8.0, 3, 30, None,
      "Pad zone ceiling (R6)."),
@@ -268,6 +276,8 @@ def cross_check(values: dict, cfg) -> ValidationReport:
     """Rules R1..R14 over a complete settings dict. Errors block Prepare; warnings are advisory."""
     v = values
     E, W = [], []
+    if (v["pad_lat"] is None) != (v["pad_lon"] is None):
+        E.append(Issue("pad_coordinates", ("pad_lat", "pad_lon"), "Enter both pad coordinates or leave both blank."))
     ids = [d.id for d in cfg.drones]
     deliv = [d for d in cfg.drones if d.role == "delivery"]
     ck = {i: drone_key(i, "cruise_alt_m") for i in ids}
