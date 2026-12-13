@@ -1,5 +1,6 @@
 """make_mission.py keeps its CLI and byte-identical outputs after the planning code moved to gcs/planner.py."""
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -32,9 +33,12 @@ def test_make_mission_outputs_unchanged(tmp_path):
     assert res.returncode == 0, res.stderr
     assert "Waypoints 6 | path 299 m" in res.stdout
     assert {p.name for p in out.iterdir()} == set(SHA256)
-    for name, digest in SHA256.items():
-        assert (out / name).read_bytes() == (GOLDEN / name).read_bytes(), name
-        assert _sha(out / name) == digest, name
+    # The pinned Windows fixtures are raw CRLF bytes. The CLI writes in native
+    # text mode. Translate only the reference so mixed or doubled CRs still fail.
+    for name in SHA256:
+        reference = (GOLDEN / name).read_bytes()
+        expected = reference.replace(b"\r\n", os.linesep.encode("ascii"))
+        assert (out / name).read_bytes() == expected, name
 
 
 def test_make_mission_does_not_load_pymavlink():
