@@ -190,6 +190,9 @@ def test_dashboard_browser(orch):
             page.set_input_files("#file-input", MISSION)
             button.click(timeout=5000)
             pw.expect(status).to_have_text("PASS")
+            pw.expect(page.locator(".placement-square")).to_have_count(1)
+            page.locator("#placement").check()
+            pw.expect(page.locator("#placement-status")).to_have_text("CONFIRMED")
             pw.expect(page.locator(".check-group")).to_have_count(3)
             page.locator(".check-group summary").first.click()
             pw.expect(page.locator(".check-group li")).to_have_count(25)
@@ -213,3 +216,43 @@ def test_dashboard_browser(orch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_square_placement(orch):
+    load(orch)
+    lat, lon = BASE_HOME
+    assert run(orch, "update_settings", changes={"pad_lat": lat, "pad_lon": lon}).ok
+    frame = orch.plan.areas.frame
+    x, y = frame.to_xy(lat, lon)
+
+    def check(dx, dy):
+        a, b = frame.to_ll(x + dx, y + dy)
+        orch.fleet.change("scout", lat=a, lon=b)
+        assert run(orch).ok
+        return next(i for i in orch.published().checklists["scout"].items if i.id == "near_pad")
+
+    assert check(1.8288, 1.8288).status == "pass"
+    assert check(1.83, 0).status == "warn"
+    pad = orch.published().placement
+    assert pad["source"] == "fixed"
+    assert frame.to_xy(*pad["corners"][0]) == pytest.approx((x - 1.8288, y - 1.8288))
+    assert run(orch, "update_settings", changes={"pad_bearing_deg": 45}).ok
+    assert check(2, 0).status == "pass"
+    assert check(1.5, 1.5).status == "warn"
+    assert run(orch, "update_settings", changes={"pad_side_ft": 16}).ok
+    assert check(1.5, 1.5).status == "pass"
+
+
+def test_placement_bound_to_run(orch):
+    load(orch)
+    assert run(orch).ok
+    pad = orch.published().placement
+    assert pad["source"] == "estimated" and not pad["confirmed"]
+    assert run(orch, "placement", run_id=pad["run_id"], confirmed=True).ok
+    assert orch.published().placement["confirmed"]
+    assert run(orch).ok
+    assert not orch.published().placement["confirmed"]
+    assert run(orch, "placement", run_id=pad["run_id"], confirmed=True).code == 409
+    assert run(orch, "update_settings", changes={"pad_lat": BASE_HOME[0]}).ok
+    assert not orch.published().placement
+    assert run(orch).code == 409

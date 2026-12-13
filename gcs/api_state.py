@@ -168,7 +168,7 @@ def build(pub: PublishedState, cfg, videos: dict | None = None) -> dict[str, Any
         "mission": mission_section(pub),
         "plan": plan_section(pub),
         "drones": drones,
-        "diagnostics": summary(pub.checklists),
+        "diagnostics": {**summary(pub.checklists), "placement": pub.placement},
         "survivors": [],
         "deliveries": list(pub.deliveries),
         "pad": {"holder": None, "holder_kind": None, "queue": []},

@@ -168,6 +168,16 @@ def create_app(ctx: AppContext) -> Flask:
             return bad
         return _op_response(ctx.orchestrator.call("diagnostics"))
 
+    @app.post("/api/preflight/placement")
+    @require_post_guard
+    def placement():
+        body, bad = _json_body({"run_id", "confirmed"})
+        if bad:
+            return bad
+        if not isinstance(body["run_id"], str) or not isinstance(body["confirmed"], bool):
+            return _err(400, "BAD_REQUEST", "Expected a diagnostic run ID and a boolean confirmation")
+        return _op_response(ctx.orchestrator.call("placement", body))
+
     return app
 
 
