@@ -19,6 +19,7 @@ EXPECTED_ROUTES = {
     ("/api/settings/preset/load", "POST"),
     ("/api/settings/preset/save", "POST"),
     ("/api/mission/load", "POST"),
+    ("/api/preflight/diagnostics", "POST"),
 }
 
 

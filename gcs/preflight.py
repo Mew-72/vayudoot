@@ -217,7 +217,8 @@ def companion_item(snap, settings: dict) -> CheckItem:
     age, st = snap.companion_age_s, snap.companion_status
     if age is None or age > COMPANION_MAX_AGE_S:
         return CheckItem("companion", "Companion", status,
-                         "no companion heartbeat forwarded" + ("" if age is None else f" for {age:.0f} s"))
+                         "no companion heartbeat forwarded" + ("" if age is None else f" for {age:.1f} s")
+                         + f" (max {COMPANION_MAX_AGE_S:g} s)")
     if st != MAV_STATE_ACTIVE:
         return CheckItem("companion", "Companion", status, "companion has no FC data (stream rates?)")
     return CheckItem("companion", "Companion", "pass", f"active, heartbeat {age:.1f} s ago")
@@ -246,7 +247,7 @@ def check_state(snap, drone, settings: dict, plan, *, include_companion: bool = 
         items.append(CheckItem("link", "Link and sysid", "fail", f"link {st.value}"))
     gps_ok = snap.gps_fix >= 3 and snap.sats >= s["min_gps_sats"] and snap.hdop <= s["max_hdop"]
     items.append(CheckItem("gps", "GPS", "pass" if gps_ok else "fail",
-                           f"fix {snap.gps_fix}, {snap.sats} sats (min {s['min_gps_sats']}), hdop {snap.hdop:.1f} "
+                           f"fix {snap.gps_fix} (min 3), {snap.sats} sats (min {s['min_gps_sats']}), hdop {snap.hdop:.1f} "
                            f"(max {s['max_hdop']:g})"))
     if snap.batt_pct < 0:
         items.append(CheckItem("battery", "Battery", "fail", "battery monitor not configured"))

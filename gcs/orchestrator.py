@@ -23,6 +23,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Callable
 
+from gcs import diagnostics
 from gcs.board_view import EmptyBoard
 from gcs.events import Event
 from gcs.mission_file import MissionFileError, parse_mission_file
@@ -128,6 +129,7 @@ class Orchestrator:
         self._period = 1.0 / tick_hz
         self._inbox: queue.Queue = queue.Queue()
         self._handlers: dict[str, Callable[..., OpResult]] = {
+            "diagnostics": self._op_diagnostics,
             "load_mission": self._op_load, "update_settings": self._op_update_settings,
             "load_preset": self._op_load_preset, "save_preset": self._op_save_preset}
         self._ctx = MissionCtx(state=MissionState.IDLE, since=clock())
@@ -135,6 +137,7 @@ class Orchestrator:
         self._trail_t: dict[str, float] = {}
         self.cam = CameraSpec.from_config(cfg.camera)
         self.scout_id = next(d.id for d in cfg.drones if d.role == "scout")
+        self._checklists = {}
         self.mission_file = None
         self.plan = None
         self.plan_error: dict | None = None
@@ -286,6 +289,29 @@ class Orchestrator:
             self.session.write_json("mission.json", {"file": self._mission_doc(), "plan": self._plan_doc(),
                                                      "settings": self.store.current()})
 
+    def _update_diagnostics(self, snaps, *, requested=False):
+        checks = diagnostics.evaluate(self.cfg, snaps, self.plan, self.store.current())
+        if requested or diagnostics.statuses(checks) != diagnostics.statuses(self._checklists):
+            report = diagnostics.summary(checks)
+            self.session.event("INFO" if report["status"] == "pass" else "WARNING", "diagnostics",
+                               f"Preflight {report['status']}", op_id=self._current_op_id,
+                               mission=self.mission_file.name, settings_hash=self.plan.settings_hash,
+                               summary=report, checklists={k: v.to_dict() for k, v in checks.items()})
+        self._checklists = checks
+
+    def _op_diagnostics(self) -> OpResult:
+        if self._ctx.state not in (S.LOADED, S.READY):
+            res = OpResult(False, 409, "Load a mission before running diagnostics", {"error": "WRONG_STATE"})
+        elif self.plan is None or not self.plan.validation.ok or not self.store.report().ok:
+            res = OpResult(False, 409, "Resolve mission plan and settings errors first", {"error": "INVALID_PLAN"})
+        else:
+            self._checklists = {}
+            self._update_diagnostics(self.fleet.snapshots(), requested=True)
+            report = diagnostics.summary(self._checklists)
+            res = OpResult(True, 200, f"Preflight diagnostics {report['status']}", {"diagnostics": report})
+        self._log_op("diagnostics", res, {})
+        return res
+
     def _op_load(self, filename: str, data: bytes) -> OpResult:
         args = {"filename": filename, "bytes": len(data)}
         gated = self._gate("load_mission", args)
@@ -303,6 +329,7 @@ class Orchestrator:
         self._step(MissionInputs(now=now, command="load", load_ok=True))
         if prev in (S.IDLE, S.COMPLETE):
             self._new_session(now)
+        self._checklists = {}
         self.mission_file = mf
         self._replan()
         self._write_mission_json()
@@ -328,6 +355,7 @@ class Orchestrator:
         gated = self._gate(op, args)
         if gated:
             return gated
+        before = self.store.current()
         try:
             rep = fn()
         except SettingsLocked as e:
@@ -343,6 +371,8 @@ class Orchestrator:
                                                                 "detail": "; ".join(e.message for e in rep.field_errors),
                                                                 "validation": rep.to_dict()})
             else:
+                if changed and before != self.store.current():
+                    self._checklists = {}
                 if changed:
                     self._step(MissionInputs(now=self._clock(), command="settings", settings_changed=True))
                     self._replan()
@@ -375,6 +405,12 @@ class Orchestrator:
         try:
             self._drain_inbox()
             snaps = self.fleet.snapshots()
+            if self._checklists:
+                try:
+                    self._update_diagnostics(snaps)
+                except Exception:
+                    log.exception("diagnostics unavailable")
+                    self._checklists = {}
             for did, s in snaps.items():
                 if s.lat is None:
                     continue
@@ -392,7 +428,7 @@ class Orchestrator:
                 operator_log=tuple(self._op_log), events=tuple(self._events),
                 settings_locked=self.store.locked, allowed_actions=self._allowed(),
                 settings=self.store.current(), session_dir=self.session.path if self.session else None,
-                board_stats=self.board.stats())
+                checklists=self._checklists, board_stats=self.board.stats())
             self._errors = 0
         except Exception:
             self._errors += 1

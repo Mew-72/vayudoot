@@ -160,6 +160,14 @@ def create_app(ctx: AppContext) -> Flask:
             return _err(400, "FILE_TOO_LARGE", f"mission file larger than {MAX_MISSION_FILE // 2**20} MB")
         return _op_response(ctx.orchestrator.load_mission(f.filename, data))
 
+    @app.post("/api/preflight/diagnostics")
+    @require_post_guard
+    def diagnostics():
+        _, bad = _json_body(set())
+        if bad:
+            return bad
+        return _op_response(ctx.orchestrator.call("diagnostics"))
+
     return app
 
 

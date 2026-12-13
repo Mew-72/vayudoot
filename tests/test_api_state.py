@@ -12,7 +12,7 @@ from gcs.vehicle import LinkStatus, VehicleState
 
 CFG = load_config(Path(__file__).resolve().parent.parent / "gcs_config.json")
 
-TOP_KEYS = {"schema", "t", "wall", "mission", "plan", "drones", "survivors", "deliveries", "pad", "conflicts",
+TOP_KEYS = {"diagnostics", "schema", "t", "wall", "mission", "plan", "drones", "survivors", "deliveries", "pad", "conflicts",
             "progress", "reports", "operator_log", "events", "warnings"}
 MISSION_KEYS = {"state", "since_s", "reason", "elapsed_s", "time_limit_s", "recall_at_s", "countdown_s",
                 "settings_locked", "session_dir", "allowed_actions", "file"}

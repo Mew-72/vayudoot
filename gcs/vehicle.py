@@ -111,6 +111,8 @@ class VehicleState:
     statustext: tuple[str, ...] = ()
     t: float = 0.0
     foreign_hb_count: int = 0
+    gps_age_s: float | None = None
+    status_age_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -196,6 +198,7 @@ class VehicleLink:
         self._pos = collections.deque(maxlen=400)   # (t, lat, lon, rel_alt_m)
         self._att = collections.deque(maxlen=900)   # (t, roll, pitch, yaw)
         self._gpi: dict = {}
+        self._gps_t = self._status_t = None
         self._gps = (0, 0, 99.0)
         self._batt = (-1, -1.0)
         self._rc: tuple[bool | None, bool | None] = (None, None)
@@ -424,8 +427,10 @@ class VehicleLink:
                 self._att.append((now, msg.roll, msg.pitch, msg.yaw))
             elif k == "GPS_RAW_INT":
                 hdop = 99.0 if msg.eph in (0, 65535) else msg.eph / 100.0
+                self._gps_t = now
                 self._gps = (int(msg.fix_type), int(msg.satellites_visible), hdop)
             elif k == "SYS_STATUS":
+                self._status_t = now
                 volt = -1.0 if msg.voltage_battery in (65535, 0xFFFF) else msg.voltage_battery / 1000.0
                 self._batt = (int(msg.battery_remaining), volt)
                 present = msg.onboard_control_sensors_present & RC_RECEIVER_BIT
@@ -486,6 +491,8 @@ class VehicleLink:
                 mode=MODE_NAMES.get(self._custom_mode, "UNKNOWN" if self._custom_mode is None else str(self._custom_mode)),
                 custom_mode=self._custom_mode, armed=self._armed, landed_state=self._landed,
                 batt_pct=self._batt[0], batt_v=self._batt[1],
+                gps_age_s=None if self._gps_t is None else now - self._gps_t,
+                status_age_s=None if self._status_t is None else now - self._status_t,
                 gps_fix=self._gps[0], sats=self._gps[1], hdop=self._gps[2],
                 home=self._home, mission_seq=self._mission_seq, mission_reached=self._mission_reached,
                 servo_pwm=tuple(self._servo), fw_version=self._fw,
