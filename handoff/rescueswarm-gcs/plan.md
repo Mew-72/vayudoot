@@ -8,7 +8,7 @@ See [the handoff](../HANDOFF.md) for merged PRs, test results and setup. The ste
 - **G3** next. Diagnostics and early exit merged. Verify the remaining control flow, dashboard integration and deconfliction before sign-off.
 - **G4** standalone camera demo available. Companion, board and video integration pending.
 - **G5** offline reporting merged. Assignment, delivery, progress and session integration pending.
-- **G6** CI and focused guides merged. Final README and end-to-end verification pending.
+- **G6** CI and focused guides merged. README and offline dashboard guide added. Full mission verification pending.
 
 Source of truth: `d:/rescue_demo_pack/.agents/tasks/rescueswarm-gcs/design.md` (sections cited as §N) plus every "Fix" in `design-review.md` rev 2 (cited as RF#N). RF fixes override conflicting design text. Brief: `brief.md`. Requirements and design are approved; this plan only sequences them.
 

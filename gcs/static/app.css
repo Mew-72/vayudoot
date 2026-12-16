@@ -54,6 +54,26 @@ button:focus-visible, [tabindex]:focus-visible { outline: 3px solid var(--focus)
 .layout { flex: 1; display: flex; min-height: 0; }
 .map-wrap { flex: 1; min-width: 0; }
 #map { width: 100%; height: 100%; background: #262c33; }
+.map-grid {
+  background-color: #262c34;
+  background-image: linear-gradient(#46505c 1px, transparent 1px),
+    linear-gradient(90deg, #46505c 1px, transparent 1px);
+  background-size: 32px 32px;
+}
+.map-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  max-width: min(360px, 40vw);
+  padding: 6px 8px;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid #4a5868;
+  border-radius: 4px;
+  font: 13px/1.4 system-ui, sans-serif;
+}
+.map-status { font-variant-numeric: tabular-nums; }
 .side {
   width: 380px;
   max-width: 45vw;

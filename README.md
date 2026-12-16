@@ -1,3 +1,24 @@
+# RescueSwarm ground control station
+
+Use the [offline dashboard guide](docs/gcs-dashboard.md) to rehearse with Scout, Delivery A and Delivery B on one laptop. The demo uses three local telemetry sources and a sample search boundary. No aircraft, camera or map download is required.
+
+With Python 3.11, install the laptop dependencies from the repository root in a virtual environment. Run these commands in the first terminal.
+
+```sh
+python -m pip install -r requirements.txt
+python -m gcs --config gcs_config.fakes.json
+```
+
+In a second terminal using the same environment, run the fake fleet.
+
+```sh
+python tools/run_fakes.py --config gcs_config.fakes.json
+```
+
+Open [the local dashboard](http://127.0.0.1:8000/), choose **Load mission** and select [square.csv](tests/fixtures/missions/square.csv). See [diagnostics](docs/preflight/README.md), [offline reporting](docs/reporting.md) and [tests](docs/testing.md) for details.
+
+The older single-Scout demo below runs a separate server on the same default port. Keep it stopped during this rehearsal.
+
 # Scout drone demo pack
 
 Autonomous survey of a field: plan -> geofence + mission upload -> arm -> take off -> AUTO lawnmower -> RTL -> land,

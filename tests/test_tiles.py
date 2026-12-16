@@ -93,9 +93,26 @@ def test_tile_info(tmp_path):
     empty = tiles.tile_info(tmp_path / "none")
     assert empty["cached"] is False and empty["zooms"] == [] and empty["max_zoom"] is None
     for z in (14, 15, 16):
-        (tmp_path / str(z)).mkdir()
+        column = tmp_path / str(z) / "1"
+        column.mkdir(parents=True)
+        (column / "2.jpg").write_bytes(b"jpeg")
     (tmp_path / "notazoom").mkdir()
     (tmp_path / "source.json").write_text(json.dumps({"source": "eox", "attribution": "EOX", "fetched_at": "x"}))
     info = tiles.tile_info(tmp_path)
     assert info == {"cached": True, "source": "eox", "attribution": "EOX", "zooms": [14, 15, 16],
                     "min_zoom": 14, "max_zoom": 16, "fetched_at": "x"}
+
+
+def test_incomplete_cache_does_not_advertise_imagery(tmp_path):
+    (tmp_path / "source.json").write_text("[]")
+    (tmp_path / "16").mkdir()
+    column = tmp_path / "15" / "3"
+    column.mkdir(parents=True)
+    for name in ("0.jpg.part", "40000.png", "01.jpg", "bad.png"):
+        (column / name).write_bytes(b"partial")
+    (column / "1.jpg").touch()
+    assert tiles.tile_info(tmp_path)["cached"] is False
+    assert tiles.find_tile(tmp_path, 15, 3, 1) is None
+    (column / "1.png").write_bytes(tiles.grid_png())
+    assert tiles.tile_info(tmp_path)["zooms"] == [15]
+    assert tiles.find_tile(tmp_path, 15, 3, 1).endswith("1.png")

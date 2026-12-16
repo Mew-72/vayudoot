@@ -338,9 +338,10 @@ class Orchestrator:
             res = OpResult(False, 400, f"{e.code}: {e.detail}", {"error": e.code, "detail": e.detail})
             self._log_op("load_mission", res, args)
             return res
-        self._step(MissionInputs(now=now, command="load", load_ok=True))
+        # Route the load event to the new session, including after COMPLETE.
         if prev in (S.IDLE, S.COMPLETE):
             self._new_session(now)
+        self._step(MissionInputs(now=now, command="load", load_ok=True))
         self._checklists, self._placement = {}, {}
         self.mission_file = mf
         self._replan()

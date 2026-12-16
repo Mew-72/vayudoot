@@ -202,11 +202,24 @@ def fleet(metadata, tracks, deliveries):
 def timing(meta, events, times):
     state = start = end = None
     for row in events:
+        # Older GCS versions opened the session after logging IDLE -> LOADED.
+        # A successful load is evidence of LOADED, never of a flight start.
+        if (
+            state is None
+            and row.get("log") == "operator_log.jsonl"
+            and row.get("action") == "load_mission"
+            and row.get("ok") is True
+        ):
+            state = "LOADED"
         if row.get("source") != "mission":
             continue
         match = re.search(r"->\s*([A-Z_]+)", str(row.get("message")))
         transition = first(obj(row.get("data")), "state", "to") or (match and match[1])
         if transition:
+            # The same versions logged the next mission's load before rotating
+            # the completed session. Keep the event in the audit trail.
+            if state == "COMPLETE" and str(transition).upper() == "LOADED":
+                continue
             state = str(transition).upper()
             if state == "RUNNING":
                 start = when(row)
@@ -256,25 +269,36 @@ def board_snapshot(events):
     return list(latest.values()) or None
 
 
-def checklist_events(document):
+def checklist_items(document):
     """Accept one DroneChecklist.to_dict() or a mapping keyed by drone ID."""
     if isinstance(document.get("items"), list):
         document = {drone(document): document}
     for name, entry in document.items():
         for item in items(obj(entry).get("items")):
-            if not obj(item):
-                continue
-            status = str(item.get("status", "")).lower()
-            level = {"fail": "ERROR", "warn": "WARNING"}.get(status, "INFO")
-            label = first(item, "label", "id") or "Check"
-            yield dict(
-                log="checklist.json",
-                source=name,
-                utc=when(item),
-                level=level,
-                message=f"{label} ({status}) {item.get('detail','')}".strip(),
-                data=item,
-            )
+            if obj(item):
+                yield name, item
+
+
+def checklist_events(document):
+    for name, item in checklist_items(document):
+        status = str(item.get("status", "")).lower()
+        level = {"fail": "ERROR", "warn": "WARNING"}.get(status, "INFO")
+        label = first(item, "label", "id") or "Check"
+        yield dict(
+            log="checklist.json",
+            source=name,
+            utc=when(item),
+            level=level,
+            message=f"{label} ({status}) {item.get('detail','')}".strip(),
+            data=item,
+        )
+
+
+def diagnostic_checks(event):
+    """Read a diagnostic snapshot without duplicating its event or alert in exports."""
+    if event.get("source") == "diagnostics":
+        data = obj(event.get("data"))
+        yield from checklist_items(obj(data.get("checklists")))
 
 
 def load(path):
@@ -325,6 +349,8 @@ def load(path):
     ]
     drones = fleet(meta, tracks, deliveries)
     for event in events:
+        for drone_id, _ in diagnostic_checks(event):
+            drones.setdefault(drone_id, None)
         name = first(event, "drone", "drone_id")
         if name is None:
             name = first(obj(event.get("data")), "drone", "drone_id")

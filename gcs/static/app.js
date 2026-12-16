@@ -43,15 +43,99 @@
   }
 
   // ------------------------------------------------------------------ map
+  var FIELD_ZOOM = 18;
+  var fieldBounds = null;
+  var fitButton = null;
+
+  function fitField() {
+    if (fieldBounds) {
+      map.fitBounds(fieldBounds, { padding: [36, 36], maxZoom: FIELD_ZOOM, animate: false });
+      centred = true;
+    }
+  }
+
+  // A zoom directory may cover a different field. Try the actual XYZ tile,
+  // then the matching portion of each coarser cached ancestor.
+  async function paintTile(canvas, coords, levels, signal) {
+    for (var z of levels) {
+      if (z > coords.z) { continue; }
+      var scale = Math.pow(2, coords.z - z);
+      var x = Math.floor(coords.x / scale), y = Math.floor(coords.y / scale);
+      try {
+        var r = await fetch("/tiles/" + z + "/" + x + "/" + y, { signal: signal });
+        if (!r.ok || r.headers.get("X-Tile-Fallback") === "1") { continue; }
+        var img = await createImageBitmap(await r.blob());
+        var w = img.width / scale, h = img.height / scale;
+        canvas.getContext("2d").drawImage(img, (coords.x % scale) * w, (coords.y % scale) * h,
+          w, h, 0, 0, canvas.width, canvas.height);
+        img.close();
+        canvas.dataset.sourceZoom = String(z);
+        return;
+      } catch (err) {
+        if (signal.aborted) { return; }
+        // A corrupt or unavailable image must not hide the plan or stop polling.
+      }
+    }
+    canvas.classList.add("map-grid");
+  }
+
   function initMap(info) {
-    map = L.map("map", { zoomControl: true, attributionControl: true }).setView([0, 0], 2);
+    map = L.map("map", { maxZoom: 22 }).setView([0, 0], 2);
     map.attributionControl.setPrefix("Leaflet");
-    var nativeMax = (info && info.max_zoom !== null && info.max_zoom !== undefined) ? info.max_zoom : 21;
-    L.tileLayer("/tiles/{z}/{x}/{y}", {
-      maxNativeZoom: nativeMax,
-      maxZoom: 21,
+    L.control.scale({ imperial: false }).addTo(map);
+    var levels = info && Array.isArray(info.zooms) ? info.zooms.slice().reverse() : [];
+    var nativeMax = levels.length ? levels[0] : 22;
+    var layer = L.gridLayer({
+      maxNativeZoom: nativeMax, maxZoom: 22,
       attribution: escapeHtml((info && info.attribution) || "")
-    }).addTo(map);
+    });
+    layer.createTile = function (coords, done) {
+      var tile = el("canvas");
+      tile.width = tile.height = 256;
+      tile.dataset.xyz = [coords.x, coords.y, coords.z].join("/");
+      tile.request = new AbortController();
+      paintTile(tile, coords, levels, tile.request.signal).then(function () {
+        if (!tile.request.signal.aborted) { done(null, tile); }
+      });
+      return tile;
+    };
+    layer.on("tileunload", function (e) { e.tile.request.abort(); });
+
+    var controls = L.control({ position: "topright" });
+    var status = el("span", "map-status");
+    status.setAttribute("role", "status");
+    fitButton = el("button", null, "Fit field");
+    fitButton.type = "button";
+    fitButton.disabled = true;
+    fitButton.addEventListener("click", fitField);
+    controls.onAdd = function () {
+      var bar = el("div", "map-controls");
+      bar.append(status, fitButton);
+      L.DomEvent.disableClickPropagation(bar);
+      return bar;
+    };
+    controls.addTo(map);
+
+    function showCoverage() {
+      var zoom = map.getZoom(), z = Math.min(zoom, nativeMax);
+      var point = map.project(map.wrapLatLng(map.getCenter()), z).divideBy(256).floor();
+      var key = [point.x, point.y, z].join("/");
+      var tile = layer.getContainer().querySelector('.leaflet-tile-loaded[data-xyz="' + key + '"]');
+      var text = "Checking imagery…";
+      if (!info) { text = "Grid only · cache status unavailable"; }
+      else if (!levels.length) { text = "Grid only · no cached imagery"; }
+      else if (tile && tile.dataset.sourceZoom) {
+        var source = Number(tile.dataset.sourceZoom);
+        text = "Center · z" + source + " imagery" + (zoom > source ? " ×" + Math.pow(2, zoom - source) : "");
+      } else if (tile || z < levels[levels.length - 1]) {
+        text = "Grid · no imagery at center";
+      }
+      status.textContent = "z" + zoom + " · " + text;
+    }
+    layer.addTo(map);
+    layer.on("load", showCoverage);
+    map.on("moveend", showCoverage);
+    showCoverage();
     planLayer = L.layerGroup().addTo(map);
   }
 
@@ -108,7 +192,7 @@
   // ------------------------------------------------------------------ plan: boundaries, path, estimates
   function drawPlan(p, corners) {
     var key = JSON.stringify([p.boundary, p.fence, p.safe, p.scout_path, corners]);
-    if (key === planKey || !planLayer) { return; }
+    if (!planLayer || (key === planKey && fitKey)) { return; }
     planKey = key;
     planLayer.clearLayers();
     if (p.boundary.length) {
@@ -128,10 +212,11 @@
         fillOpacity: 0.16, interactive: false }).addTo(planLayer);
     }
     var bkey = JSON.stringify(p.boundary);
-    if (p.boundary.length && bkey !== fitKey) {
+    if (bkey !== fitKey) {
       fitKey = bkey;
-      map.fitBounds(L.latLngBounds(p.boundary), { padding: [24, 24] });
-      centred = true;
+      fieldBounds = p.boundary.length ? L.latLngBounds(p.boundary) : null;
+      fitButton.disabled = !fieldBounds;
+      fitField();
     }
   }
 
@@ -432,7 +517,7 @@
         markers[d.id].setIcon(droneIcon(d));
       }
       trails[d.id].setLatLngs((d.trail || []).concat([ll]));
-      if (!centred) { map.setView(ll, 18); centred = true; }
+      if (!centred) { map.setView(ll, FIELD_ZOOM); centred = true; }
     });
   }
 
@@ -673,7 +758,7 @@
   }
 
   fetch("/api/tiles/info", { cache: "no-store" })
-    .then(function (r) { return r.json(); })
+    .then(function (r) { return r.ok ? r.json() : null; })
     .catch(function () { return null; })
     .then(function (info) {
       initMap(info);

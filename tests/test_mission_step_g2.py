@@ -228,3 +228,14 @@ def test_pending_202_and_op_id_in_operator_log(orch, monkeypatch):
     entry = next(e for e in orch.published().operator_log if e["op_id"] == res.data["op_id"])
     assert entry["action"] == "update_settings" and entry["ok"] is True
     assert orch.store.current()["ceiling_m"] == 45.0
+
+
+def test_next_load_does_not_reopen_completed_session(orch):
+    assert orch.load_mission("square.kml", data("square.kml")).ok
+    old = orch.session
+    orch._ctx = MissionCtx(S.COMPLETE, 0.0)
+    assert orch.load_mission("square.csv", data("square.csv")).ok
+    assert orch.session is not old
+    transition = "COMPLETE -> LOADED"
+    assert not any(e["message"].startswith(transition) for e in old.recent_events())
+    assert any(e["message"].startswith(transition) for e in orch.session.recent_events())
