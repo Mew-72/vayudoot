@@ -112,12 +112,15 @@ class _UdpWriter:
 class FakeAutopilot:
     def __init__(self, sysid: int = 1, port: int = 14560, *, host: str = "127.0.0.1",
                  home: tuple[float, float] = (-35.363261, 149.165230), fw: str = "4.6",
-                 companion_port: int | None = None, time_scale: float = 1.0,
+                 companion_port: int | None = None, fake_companion_id: int | None = None,
+                 time_scale: float = 1.0,
                  batt_drain_pct_per_min: float = 2.0, record: str | None = None,
                  override_after_s: float | None = None, verbose: bool = False,
                  params: dict[str, float] | None = None, drop_param_replies: int = 0, rc_failsafe: bool = False):
         if fw not in FW_VERSIONS:
             raise ValueError(f"fw must be one of {sorted(FW_VERSIONS)}")
+        if fake_companion_id is not None and (host != "127.0.0.1" or not 2 <= fake_companion_id <= 255):
+            raise ValueError("fake companion requires 127.0.0.1 and a component ID between 2 and 255")
         self.sysid, self.port, self.host = sysid, port, host
         self.home = (float(home[0]), float(home[1]))
         self.fw = fw
@@ -163,7 +166,11 @@ class FakeAutopilot:
             self._sock.ioctl(socket.SIO_UDP_CONNRESET, False)
         self._sock.bind(("", 0))
         self._sock.settimeout(0.2)
-        self.mav = mavlink2.MAVLink(_UdpWriter(self._sock, (host, port)), srcSystem=sysid, srcComponent=1)
+        writer = _UdpWriter(self._sock, (host, port))
+        self.mav = mavlink2.MAVLink(writer, srcSystem=sysid, srcComponent=1)
+        # Independent sequence numbers on the same simulated link.
+        self._companion = (mavlink2.MAVLink(writer, srcSystem=sysid, srcComponent=fake_companion_id)
+                           if fake_companion_id is not None else None)
         self.mav.robust_parsing = True
 
     # ------------------------------------------------------------------ lifecycle
@@ -269,6 +276,9 @@ class FakeAutopilot:
     def _hb_loop(self) -> None:
         while not self._stop.is_set():
             self._send_heartbeat()
+            if self._companion and not self._paused.is_set() and not self._stop.is_set():
+                self._companion.heartbeat_send(mv.MAV_TYPE_ONBOARD_CONTROLLER, mv.MAV_AUTOPILOT_INVALID,
+                                               0, 0, mv.MAV_STATE_ACTIVE)
             self._stop.wait(1.0)
 
     def _send_heartbeat(self) -> None:
@@ -642,6 +652,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--home", type=_latlon, default=(-35.363261, 149.165230),
                     help="home LAT,LON (write --home=-35.36,149.16 when LAT is negative)")
     ap.add_argument("--fw", choices=sorted(FW_VERSIONS), default="4.6", help="firmware family to imitate")
+    ap.add_argument("--fake-companion-id", type=int, help="local test heartbeat component ID (2..255)")
     ap.add_argument("--companion-port", type=int, default=None, help="companion forwarding port (G4)")
     ap.add_argument("--time-scale", type=float, default=1.0, help="simulated seconds per real second")
     ap.add_argument("--batt-drain", type=float, default=2.0, help="battery %% per minute while armed")
@@ -667,10 +678,13 @@ def parse_args(argv=None) -> argparse.Namespace:
 def main(argv=None) -> None:
     a = parse_args(argv)
     fake = FakeAutopilot(a.sysid, a.port, host=a.host, home=a.home, fw=a.fw, companion_port=a.companion_port,
-                         time_scale=a.time_scale, batt_drain_pct_per_min=a.batt_drain, record=a.record,
+                         fake_companion_id=a.fake_companion_id, time_scale=a.time_scale,
+                         batt_drain_pct_per_min=a.batt_drain, record=a.record,
                          override_after_s=a.override_after, verbose=not a.quiet, params=dict(a.param),
                          drop_param_replies=a.drop_param_replies, rc_failsafe=a.rc_failsafe)
     fake.start()
+    if a.fake_companion_id is not None:
+        print(f"SIMULATED companion heartbeat: sysid {a.sysid}, component {a.fake_companion_id}", flush=True)
     print(f"FAKE autopilot sysid {a.sysid} -> udp {a.host}:{a.port} (fw {a.fw}); Ctrl+C to stop", flush=True)
     try:
         while True:

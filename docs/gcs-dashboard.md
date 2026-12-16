@@ -32,6 +32,14 @@ In the second terminal, start the simulated telemetry.
 python tools/run_fakes.py --config gcs_config.fakes.json
 ```
 
+To test with a simulated Scout companion, use this command instead in the second terminal.
+
+```sh
+python tools/run_fakes.py --config gcs_config.fakes.json --fake-companion
+```
+
+The Scout fake sends a simulated active heartbeat once per second on 127.0.0.1. This tests heartbeat reception only. It provides no camera, detector or proof of hardware readiness. Omit the flag to test a missing companion.
+
 Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/). Wait for Scout, Delivery A and Delivery B to connect. Their simulated homes are only 1.2 m apart, so markers may overlap.
 
 ## Rehearse a mission review
