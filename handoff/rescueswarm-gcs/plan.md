@@ -5,7 +5,7 @@
 See [the handoff](../HANDOFF.md) for merged PRs, test results and setup. The steps below retain the original acceptance criteria.
 
 - **G1–G2** approved. Preserve regression coverage.
-- **G3** next. Diagnostics and early exit merged. Verify the remaining control flow, dashboard integration and deconfliction before sign-off.
+- **G3** implemented for local simulation. See [verification evidence](g3-verification.md). Review remains open.
 - **G4** standalone camera demo available. Companion, board and video integration pending.
 - **G5** offline reporting merged. Assignment, delivery, progress and session integration pending.
 - **G6** CI and focused guides merged. README and offline dashboard guide added. Full mission verification pending.

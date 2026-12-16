@@ -21,6 +21,10 @@ EXPECTED_ROUTES = {
     ("/api/mission/load", "POST"),
     ("/api/preflight/placement", "POST"),
     ("/api/preflight/diagnostics", "POST"),
+    ("/api/mission/prepare", "POST"),
+    ("/api/mission/start", "POST"),
+    ("/api/mission/recall", "POST"),
+    ("/api/mission/abort", "POST"),
 }
 
 

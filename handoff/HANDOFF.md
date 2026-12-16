@@ -12,12 +12,12 @@ NIDAR RescueSwarm: one offline GCS app (laptop) that controls 3 drones (1 scout,
 |---|---|---|
 | G1 | link layer, fake autopilots, live fleet web view, offline tile cache | Done, review APPROVED |
 | G2 | mission file loading, settings + presets, planner with nested boundaries | Done, review APPROVED |
-| G3 · 7–9 | Preflight and mission controls | Partial. Read-only diagnostics and the preflight early exit are merged. Prepare, Start, Recall and Abort still lack dashboard integration. Deconfliction needs integration tests and review. |
-| G4 · 10–12 | Companion, survivor board and video | Standalone camera/YOLO demo only. Companion integration, survivor messages, shared board and live video panel remain open. |
-| G5 · 13–15 | Assignment, delivery and reporting | Offline reports, history and exports work from saved files. Assignment, delivery, live progress and completion logging remain open. Reports now include per-drone diagnostics from dashboard sessions. Full execution logs remain unverified. |
-| G6 · 16 | Documentation and acceptance | README and [offline operator guide](../docs/gcs-dashboard.md) cover the simulated dashboard. Full mission simulation, operating procedures for future controls and final review remain open. |
+| G3 · 7–9 | Preflight and mission controls | Implemented for local rehearsal. [G3 verification](rescueswarm-gcs/g3-verification.md) covers Prepare, Start, Recall, Abort, override handling and separation checks. Review pending. |
+| G4 · 10–12 | Companion, survivor board and video | Standalone camera/YOLO demo and optional fake companion heartbeat. Companion integration, survivor messages, shared board and live video panel remain open. |
+| G5 · 13–15 | Assignment, delivery and reporting | Offline reports, history and exports work from saved files. G3 logs telemetry and Scout completion. Assignment, delivery and board progress remain open. |
+| G6 · 16 | Documentation and acceptance | README and [offline operator guide](../docs/gcs-dashboard.md) cover the simulated dashboard. The complete rescue workflow and final review remain open. |
 
-### Dashboard verification · 16 December 2026
+### Earlier dashboard verification before G3 · 16 December 2026
 
 - Ran the Linux suite with Python 3.12, worker checks and Chromium 152. All 451 tests passed. See [browser setup](../docs/testing.md) to reproduce the optional tests.
 - Two loopback rehearsals connected all three fake vehicles, loaded the sample CSV and generated an offline report from the new session. The Scout lacked a companion heartbeat as expected. Both rehearsals stopped at LOADED.
@@ -53,7 +53,7 @@ An October bundle is outdated. Fetch the current branch before continuing.
 ### Continue the work
 
 1. Check Ubuntu and Windows CI for the integrated revision. Run the optional Chromium tests separately if CI skips them.
-2. Resume G3 in [the plan](rescueswarm-gcs/plan.md). Compare sections 3.x with `gcs/orchestrator.py`, `gcs/server.py` and the existing preflight, scout and deconfliction modules. Verify mission state transitions and failure paths with fakes. Record G3 verification and review before moving on.
+2. Review G3 against [the plan](rescueswarm-gcs/plan.md) and the [local rehearsal](../docs/gcs-dashboard.md#rehearse-the-mission-controls). The Scout workflow has only been exercised on fakes.
 3. Continue G4–G6 using the table above. Reuse the reporting module and check its input schemas against the session logs. Preserve the golden mission outputs and track the design review findings through each group.
 
 Resolve old Windows paths relative to this checkout. The original reviews and verification logs are historical records.
@@ -71,7 +71,7 @@ Resolve old Windows paths relative to this checkout. The original reviews and ve
 ## Not verified yet
 
 - Nothing has been run on real radios or a real flight controller.
-- Verify GITAM field alignment against independently sourced imagery. Full browser acceptance depends on the remaining mission controls.
+- Verify GITAM field alignment against independently sourced imagery. Full browser acceptance depends on companion, survivor and delivery integration.
 - Group 1 was run against 3 ArduPilot SITL instances in WSL (tools/sitl_fleet.sh); later groups were only run against the fake autopilots.
 - Real mission-file format from the organisers is unknown; parsers cover `.waypoints`, `.poly`, KML/KMZ, GeoJSON, CSV.
 

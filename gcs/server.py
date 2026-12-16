@@ -5,6 +5,7 @@ operator controls, so only bind to another address on the team's own isolated ne
 
 G1 routes: /, /static/<path>, /api/health, /api/state, /tiles/<z>/<x>/<y>, /api/tiles/info.
 G2 routes: GET/POST /api/settings, POST /api/settings/preset/load|save, POST /api/mission/load.
+G3 routes: POST /api/preflight/diagnostics|placement, POST /api/mission/prepare|start|recall|abort.
 Every /api/* response is Cache-Control: no-store. POST routes use @require_post_guard.
 """
 from __future__ import annotations
@@ -177,6 +178,28 @@ def create_app(ctx: AppContext) -> Flask:
         if not isinstance(body["run_id"], str) or not isinstance(body["confirmed"], bool):
             return _err(400, "BAD_REQUEST", "Expected a diagnostic run ID and a boolean confirmation")
         return _op_response(ctx.orchestrator.call("placement", body))
+
+    @app.post("/api/mission/prepare", defaults={"action": "prepare"})
+    @app.post("/api/mission/recall", defaults={"action": "recall"})
+    @app.post("/api/mission/abort", defaults={"action": "abort"})
+    @require_post_guard
+    def mission_command(action):
+        # These commands take no arguments. Allow either no body or an empty JSON object.
+        if request.content_length or request.headers.get("Transfer-Encoding"):
+            _, bad = _json_body(set())
+            if bad:
+                return bad
+        return _op_response(ctx.orchestrator.call(action))
+
+    @app.post("/api/mission/start")
+    @require_post_guard
+    def mission_start():
+        body, bad = _json_body({"confirm"})
+        if bad:
+            return bad
+        if body["confirm"] is not True:
+            return _err(400, "BAD_REQUEST", "'confirm' must be true")
+        return _op_response(ctx.orchestrator.call("start", body))
 
     return app
 

@@ -1,4 +1,4 @@
-> **16 December 2026** · See [current status and test evidence](../HANDOFF.md). This brief records the original requirements. G1 and G2 were approved. Resume at G3. Standalone camera testing and offline reports cover parts of later groups.
+> **16 December 2026** · See [current status and test evidence](../HANDOFF.md). This brief records the original requirements. G1 and G2 were approved. Review [G3 verification](g3-verification.md) before G4. Standalone camera testing and offline reports cover parts of later groups.
 
 This is heavy: 16 tasks spanning a new multi-vehicle GCS (MAVLink link layer, planner, orchestrator, deconfliction, delivery state machines, offline web UI, tile cache), a new companion-computer agent, test harness (fake autopilots + pytest), and docs. Requirements and plan are already approved by the user (below); the design phase should resolve module interfaces and the MAVLink survivor-report encoding, not re-litigate requirements. Prefer implement-and-review loops per group of tasks, with a two-pass review budget per loop.
 

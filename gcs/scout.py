@@ -120,7 +120,7 @@ def scout_step(s: ScoutState, snap, perm: Permissions, mission_state: str, launc
                 s = replace(s, retry_at=now + MISSION_START_RETRY_S)
                 events.append(Event("WARNING", "scout", f"survey start failed ({r.detail})"))
 
-    if snap.armed and (snap.alt_rel_m > 0.5 or snap.landed_state == "in_air"):
+    if health != "stale" and snap.armed and (snap.alt_rel_m > 0.5 or snap.landed_state == "in_air"):
         s = replace(s, airborne_seen=True)
 
     # ---- terminal / global rules
@@ -130,7 +130,7 @@ def scout_step(s: ScoutState, snap, perm: Permissions, mission_state: str, launc
         why = "pilot override" if health == "override" else "link lost"
         events.append(Event("WARNING", "scout", f"scout OUT: {why}"))
         return _go(s, P.OUT, now, out_reason=why), [], none, events
-    if s.phase in FLYING and s.airborne_seen and not snap.armed and not s.launch_pending:
+    if health != "stale" and s.phase in FLYING and s.airborne_seen and not snap.armed and not s.launch_pending:
         events.append(Event("INFO", "scout", "scout landed"))
         return _go(s, P.LANDED, now), [], none, events
     if ms == "EMERGENCY":
@@ -141,6 +141,23 @@ def scout_step(s: ScoutState, snap, perm: Permissions, mission_state: str, launc
         if s.phase != P.RECALLED:
             s = _go(s, P.RECALLED, now)
         return s, [], none, events
+
+    # Consume executor results even on a stale link, but keep the launch request
+    # and wait for a fresh snapshot before advancing or issuing another command.
+    if health == "stale":
+        return s, [], take if s.phase in (P.WAIT_TAKEOFF, P.TAKING_OFF) else none, events
+
+    # The FC may start a return during climb, before the first survey item.
+    if s.phase in (P.ON_PAD, P.WAIT_TAKEOFF, P.TAKING_OFF, P.SURVEY):
+        rtl = snap.mode in ("RTL", "SMART_RTL")
+        if health == "failsafe" or (rtl and s.phase in (P.TAKING_OFF, P.SURVEY)):
+            if not snap.armed and s.phase in (P.ON_PAD, P.WAIT_TAKEOFF):
+                events.append(Event("WARNING", "scout", "scout OUT: FC failsafe before launch"))
+                return _go(s, P.OUT, now, out_reason="FC failsafe"), [], none, events
+            ended = rtl and mission_done and s.phase == P.SURVEY
+            why = "mission end" if ended else "FC failsafe"
+            events.append(Event("INFO" if ended else "WARNING", "scout", f"scout returning ({why})"))
+            return _go(s, P.RETURNING, now, return_reason=why), [], none, events
 
     # ---- normal phases
     if s.phase == P.ON_PAD:
@@ -164,10 +181,6 @@ def scout_step(s: ScoutState, snap, perm: Permissions, mission_state: str, launc
         return s, [], take, events
 
     if s.phase == P.SURVEY:
-        if snap.mode in ("RTL", "SMART_RTL"):
-            why = "mission end" if mission_done else "FC failsafe"
-            events.append(Event("INFO" if mission_done else "WARNING", "scout", f"scout returning ({why})"))
-            return _go(s, P.RETURNING, now, return_reason=why), [], none, events
         low = settings.get("batt_return_pct", 0)
         if 0 <= snap.batt_pct < low:
             actions.append(make_action(did, "RTL"))
@@ -209,7 +222,8 @@ class LandingState:
 
 
 def rtl_hovering_now(snap, home_xy, frame, rtl_alt: float, s) -> bool:
-    if snap.lat is None or home_xy is None or frame is None or snap.mode != "RTL" or not snap.armed:
+    if (snap.lat is None or snap.lon is None or home_xy is None or frame is None
+            or snap.mode != "RTL" or not snap.armed):
         return False
     x, y = frame.to_xy(snap.lat, snap.lon)
     return (math.hypot(x - home_xy[0], y - home_xy[1]) <= s["pad_radius_m"]
@@ -221,7 +235,7 @@ def landing_step(ls: LandingState, snaps: dict, homes_xy: dict, frame, deconf, e
     """GCS-sequenced landing of RTL-hovering drones, lowest first via the pad queue."""
     if settings.get("rtl_auto_land"):
         return ls, [], {}
-    hover = dict(ls.hover_since)
+    hover = {d: t for d, t in ls.hover_since.items() if d in eligible and snaps.get(d) is not None}
     landing, held = set(ls.landing), set(ls.held)
     actions, intents = [], {}
     holds = deconf.holds if deconf is not None else {}
@@ -229,6 +243,8 @@ def landing_step(ls: LandingState, snaps: dict, homes_xy: dict, frame, deconf, e
         snap = snaps.get(did)
         if snap is None:
             continue
+        perm = permissions_for(deconf, did)
+        can_land = perm.pad_granted and perm.vertical_ok and did not in holds
         if did in landing:
             if not snap.armed:
                 landing.discard(did)
@@ -239,11 +255,9 @@ def landing_step(ls: LandingState, snaps: dict, homes_xy: dict, frame, deconf, e
             if did in holds and did not in held:
                 held.add(did)
                 actions.append(make_action(did, "HOLD"))
-            elif did in held and did not in holds:
+            elif did in held and snap.mode == "GUIDED" and can_land:
                 held.discard(did)
                 actions.append(make_action(did, "LAND"))
-            continue
-        if did not in eligible:
             continue
         rtl_alt = float(settings.get(drone_key(did, "rtl_alt_m"), 0.0))
         if rtl_hovering_now(snap, homes_xy.get(did), frame, rtl_alt, settings):
@@ -254,9 +268,7 @@ def landing_step(ls: LandingState, snaps: dict, homes_xy: dict, frame, deconf, e
         if now - hover[did] < HOVER_TIME_S:
             continue
         intents[did] = Intent(target_alt=0.0, pad_request="land")
-        perm_granted = deconf is not None and did in deconf.pad_grants
-        perm_v = deconf is not None and bool(deconf.vertical_ok.get(did, False))
-        if perm_granted and perm_v:
+        if can_land:
             actions.append(make_action(did, "LAND"))
             landing.add(did)
     return LandingState(hover_since=hover, landing=frozenset(landing), held=frozenset(held)), actions, intents

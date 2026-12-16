@@ -113,6 +113,12 @@ class Resolved:
     value: float | None
     tried: tuple[str, ...] = ()
 
+    def failure_detail(self) -> str:
+        names = "/".join(self.tried) or self.name or self.logical
+        if self.status == "timeout":
+            return f"param read timed out: {names}"
+        return f"param {names} not found"
+
 
 def checklist_of(drone_id: str, items: Iterable[CheckItem]) -> DroneChecklist:
     items = tuple(items)
@@ -195,20 +201,18 @@ def compute_params(drone, settings: dict, resolved: dict, *, gcs_sysid: int = 25
         if r is not None and r.status == "ok":
             writes[r.name] = round(float(value) * r.scale, 6)
             continue
-        names = "/".join(r.tried) if r is not None and r.tried else key
-        if r is not None and r.status == "timeout":
-            items.append(CheckItem(f"param:{key}", f"Param {key}", "fail", f"param read timed out: {names}"))
-        elif need == "required":
-            items.append(CheckItem(f"param:{key}", f"Param {key}", "fail", f"param {names} not found"))
+        if need == "required" or (r is not None and r.status == "timeout"):
+            detail = r.failure_detail() if r is not None else f"param {key} not found"
+            items.append(CheckItem(f"param:{key}", f"Param {key}", "fail", detail))
         else:
             items.append(CheckItem(f"param:{key}", f"Param {key}", "warn", need))
     r = resolved.get("this_sysid")
-    if r is not None and r.status == "ok" and int(round(r.value)) != drone.sysid:
+    if r is None or r.status != "ok":
+        detail = r.failure_detail() if r else "param MAV_SYSID/SYSID_THISMAV not found"
+        items.append(CheckItem("param:this_sysid", "Vehicle sysid param", "fail", detail))
+    elif r.value != drone.sysid:
         items.append(CheckItem("param:this_sysid", "Vehicle sysid param", "fail",
                                f"{r.name} = {r.value:g}, expected {drone.sysid}"))
-    elif r is not None and r.status != "ok":
-        items.append(CheckItem("param:this_sysid", "Vehicle sysid param", "warn",
-                               f"could not read {'/'.join(r.tried) or 'sysid'} to cross-check"))
     return writes, items
 
 
@@ -259,7 +263,7 @@ def check_state(snap, drone, settings: dict, plan, *, include_companion: bool = 
                            "armed: disarm before Prepare" if snap.armed else ""))
     items.append(CheckItem("home", "Home position", "pass" if snap.home else "fail",
                            "" if snap.home else "no HOME_POSITION yet"))
-    if snap.lat is None or plan is None:
+    if snap.lat is None or snap.lon is None or plan is None:
         items.append(CheckItem("in_fence", "Inside geofence", "fail", "no position"))
         items.append(CheckItem("near_pad", "On the pad", "warn", "no position"))
     else:
@@ -297,16 +301,23 @@ def forwarding_check(values: dict, fw_new: bool) -> CheckItem:
             bad.append(f"could not read {name}")
         elif int(round(v)) not in (1, 2):
             bad.append(f"{name} = {v:g} (must be 1 or 2, MAVLink)")
-    opts = {k: v for k, v in values.items() if k.endswith("_OPTIONS")}
-    if not opts:
-        bad.append("forwarding options not read")
-    for name, v in sorted(opts.items()):
+    protocols = {0: values.get("SERIAL0_PROTOCOL", 2), 1: values.get("SERIAL1_PROTOCOL"),
+                 2: values.get("SERIAL2_PROTOCOL")}
+    for port in (1, 2):
+        channel = mavlink_channel_of(protocols, port)
+        if channel is None:
+            continue
+        candidates = [tmpl.format(k=port, ch1=channel + 1) for tmpl, _ in candidate_order("fwd_options", fw_new)]
+        name = next((n for n in candidates if n in values), candidates[0])
+        v = values.get(name)
         if v is None:
             bad.append(f"could not read {name}")
             continue
-        mask = (2 | 16) if fw_new else 1024
+        # Apply the mask for the resolved alias on each port.
+        modern = name.startswith("MAV")
+        mask = (2 | 16) if modern else 1024
         if int(round(v)) & mask:
-            what = "NO_FORWARD/UNICAST bit set" if fw_new else "bit 10 (don't forward) set"
+            what = "NO_FORWARD/UNICAST bit set" if modern else "bit 10 (don't forward) set"
             bad.append(f"{name} = {int(round(v))}: {what}")
     if bad:
         return CheckItem("forwarding", "Companion forwarding", "fail", "; ".join(bad))
@@ -410,27 +421,30 @@ def prepare_drone(link, drone, settings: dict, plan, *, gcs_sysid: int = 255,
         subst: dict = {}
         if scout:
             prot = {}
+            missing = []
             for k in (0, 1, 2):
                 r = resolve_param_names(link, ["serial_protocol"], {"k": k})["serial_protocol"]
                 prot[k] = r.value if r.status == "ok" else None
                 if r.status == "ok":
                     before[r.name] = r.value
+                else:
+                    missing.append(r.failure_detail())
             c = mavlink_channel_of(prot, 2)
             ch_radio = mavlink_channel_of(prot, 1)
-            values = {"SERIAL1_PROTOCOL": prot.get(1), "SERIAL2_PROTOCOL": prot.get(2)}
-            fw_new = bool(cap)
-            if c is not None and ch_radio is not None:
+            values = {f"SERIAL{k}_PROTOCOL": v for k, v in prot.items()}
+            if not missing and c is not None and ch_radio is not None:
                 subst = {"c": c, "c1": c + 1}
                 for port, ch in ((1, ch_radio), (2, c)):
                     r = resolve_param_names(link, ["fwd_options"], {"k": port, "ch1": ch + 1})["fwd_options"]
-                    name = r.name or f"port {port} options"
-                    values[name] = r.value if r.status == "ok" else None
                     if r.status == "ok":
                         before[r.name] = r.value
-                        fw_new = r.name.startswith("MAV")
-            item = forwarding_check(values, fw_new)
-            if c is None and item.status == "pass":
-                item = CheckItem("forwarding", "Companion forwarding", "fail", "SERIAL2 is not a MAVLink port")
+                        values[r.name] = r.value
+                    else:
+                        missing.append(r.failure_detail())
+            if missing:
+                item = CheckItem("forwarding", "Companion forwarding", "fail", "; ".join(missing))
+            else:
+                item = forwarding_check(values, cap)
             pr.add(item)
             if item.status == "fail":
                 pr.skip_rest("skipped: earlier step failed")
@@ -446,11 +460,11 @@ def prepare_drone(link, drone, settings: dict, plan, *, gcs_sysid: int = 255,
             pr.add(CheckItem("params", "Parameters", "fail", "; ".join(i.detail for i in fails)))
             pr.skip_rest("skipped: earlier step failed")
             return pr.done(), before
-        failed_set = [n for n, v in writes.items() if not link.set_param(n, v)]
-        if failed_set:
-            pr.add(CheckItem("params", "Parameters", "fail", "could not set " + ", ".join(failed_set)))
-            pr.skip_rest("skipped: earlier step failed")
-            return pr.done(), before
+        for name, value in writes.items():
+            if not link.set_param(name, value):
+                pr.add(CheckItem("params", "Parameters", "fail", f"could not set {name}"))
+                pr.skip_rest("skipped: earlier step failed")
+                return pr.done(), before
         shown = ", ".join(f"{n}={v:g}" for n, v in writes.items()
                           if n.startswith(("RTL_ALT", "WP", "FENCE_ALT", "FS_GCS")))
         detail = f"{len(writes)} written and read back ({shown})"

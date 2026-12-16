@@ -13,14 +13,17 @@
     <div class="mission-state">
       <span class="label">Mission</span>
       <strong id="mission-state">IDLE</strong>
+      <strong id="mission-countdown" role="status"></strong>
     </div>
-    <div class="mission-timer"><span class="label">Elapsed</span> <span id="mission-elapsed">--:--</span></div>
-    <div class="mission-file"><span class="label">File</span> <span id="mission-file">none loaded</span></div>
+    <div class="mission-timer"><span class="label">Elapsed</span> <span id="mission-elapsed">--:--</span> /
+      <span id="mission-limit">--:--</span></div>
+    <div class="mission-file"><span class="label">File</span> <span id="mission-file">none loaded</span>
+      <span id="mission-area"></span></div>
     <div class="mission-actions" role="group" aria-label="Operator actions">
       <button type="button" id="btn-load" disabled>Load mission</button>
       <input type="file" id="file-input" class="visually-hidden" tabindex="-1" aria-hidden="true"
              accept=".waypoints,.txt,.poly,.kml,.kmz,.geojson,.json,.csv">
-      <button type="button" id="btn-prepare" disabled>Prepare</button>
+      <button type="button" id="btn-prepare" title="Check the fleet, configure controllers and upload the plan" disabled>Prepare</button>
       <button type="button" id="btn-start" disabled>Start</button>
       <button type="button" id="btn-recall" class="warn" disabled>Recall all</button>
       <button type="button" id="btn-abort" class="danger" disabled>Abort</button>
@@ -40,6 +43,13 @@
         <ul id="warnings" class="warnings" aria-live="polite"></ul>
       </section>
 
+      <section class="panel" aria-labelledby="pad-h">
+        <h2 id="pad-h">Pad and separation</h2>
+        <div id="pad-holder"></div>
+        <ol id="pad-queue"></ol>
+        <ul id="conflicts" class="warnings"></ul>
+      </section>
+
       <section class="panel diagnostics" aria-labelledby="checklist-h">
         <h2 id="checklist-h">Preflight diagnostics</h2>
         <div id="diagnostic-summary" role="status"></div>
@@ -52,7 +62,7 @@
             I visually verified all three drones, including propellers, fit inside the marked square.</label>
           <p class="muted">GPS drift can move the estimate. Check the markings on the ground.</p>
         </div>
-        <p class="muted">Read-only checks. A pass does not authorize flight.</p>
+        <p class="muted">Refresh diagnostics only reads telemetry. Prepare configures controllers and uploads the plan.</p>
         <button type="button" id="btn-diagnostics" disabled>Refresh diagnostics</button>
         <div id="diagnostic-error" role="alert"></div>
       </section>
@@ -65,6 +75,8 @@
           <li><span class="swatch fence" aria-hidden="true"></span>Geofence</li>
           <li><span class="swatch safe" aria-hidden="true"></span>Safe area</li>
           <li><span class="swatch path" aria-hidden="true"></span>Scout path</li>
+          <li><span class="swatch pad" aria-hidden="true"></span>Pad zone</li>
+          <li><span class="swatch conflict" aria-hidden="true"></span>Conflict</li>
         </ul>
       </section>
 
@@ -81,6 +93,13 @@
       <section class="panel placeholder" aria-labelledby="video-h">
         <h2 id="video-h">Video</h2>
         <p>Live video panel arrives with the video relay.</p>
+      </section>
+
+      <section class="panel" aria-labelledby="log-h">
+        <h2 id="log-h">Operator log</h2>
+        <ul id="operator-log" class="events" aria-live="polite"></ul>
+        <h2>Events</h2>
+        <ul id="events" class="events" aria-live="polite"></ul>
       </section>
 
       <section class="panel" aria-labelledby="settings-h">
@@ -101,10 +120,6 @@
         </form>
       </section>
 
-      <section class="panel" aria-labelledby="log-h">
-        <h2 id="log-h">Operator log and events</h2>
-        <ul id="events" class="events" aria-live="polite"></ul>
-      </section>
     </aside>
   </main>
 

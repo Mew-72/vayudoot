@@ -10,6 +10,7 @@
   var centred = false;
   var gcsOk = null;
   var planLayer = null;  // L.layerGroup with boundary / fence / safe area / scout path / pad
+  var conflictLayer = null;
   var planKey = "";
   var fitKey = "";
   var summaryKey = "";
@@ -137,6 +138,8 @@
     map.on("moveend", showCoverage);
     showCoverage();
     planLayer = L.layerGroup().addTo(map);
+    conflictLayer = L.layerGroup().addTo(map);
+    new ResizeObserver(function () { map.invalidateSize(); }).observe(map.getContainer());
   }
 
   // ------------------------------------------------------------------ operator requests
@@ -164,9 +167,57 @@
     return "HTTP " + res.status + ": " + (b.error || "") + (b.detail ? " - " + b.detail : "");
   }
 
+  // Keep a confirmation local to one action and one mission state.
+  var confirmation = null;
+  var missionState = null;
+  var pending = new Set();
+
+  function cancelConfirmation() {
+    if (!confirmation) { return; }
+    clearTimeout(confirmation.timer);
+    confirmation.button.textContent = confirmation.label;
+    confirmation.button.classList.remove("confirm");
+    confirmation = null;
+  }
+
+  function initMissionActions() {
+    ["prepare", "start", "recall", "abort"].forEach(function (action) {
+      var button = document.getElementById("btn-" + action);
+      var label = button.textContent;
+      button.addEventListener("click", function () {
+        var confirmed = confirmation && confirmation.button === button && performance.now() < confirmation.until;
+        cancelConfirmation();
+        if (action !== "prepare" && !confirmed) {
+          confirmation = { button: button, label: label, until: performance.now() + 3000,
+            timer: setTimeout(cancelConfirmation, 3000) };
+          button.textContent = "Confirm " + label.toLowerCase();
+          button.classList.add("confirm");
+          return;
+        }
+        pending.add(action);
+        button.disabled = true;
+        setStatus(label + " requested…", false);
+        post("/api/mission/" + action, action === "start" ? { confirm: true } : {}).then(function (res) {
+          if (res.status === 202) {
+            setStatus(res.body.pending ? label + " pending. Check the operator log." : res.body.message, false);
+          } else {
+            setStatus(label + " rejected. " + failText(res), true);
+          }
+        }).catch(function () {
+          setStatus(label + " outcome unknown. Check the GCS connection and operator log.", true);
+        }).finally(function () { pending.delete(action); });
+      });
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape") { cancelConfirmation(); }
+    });
+    window.addEventListener("blur", cancelConfirmation);
+  }
+
   function initLoad() {
     var input = document.getElementById("file-input");
     document.getElementById("btn-load").addEventListener("click", function () {
+      cancelConfirmation();
       input.value = "";
       input.click();
     });
@@ -191,7 +242,8 @@
 
   // ------------------------------------------------------------------ plan: boundaries, path, estimates
   function drawPlan(p, corners) {
-    var key = JSON.stringify([p.boundary, p.fence, p.safe, p.scout_path, corners]);
+    var radius = settingsDoc && settingsDoc.values.pad_radius_m;
+    var key = JSON.stringify([p.boundary, p.fence, p.safe, p.scout_path, corners, p.pad, radius]);
     if (!planLayer || (key === planKey && fitKey)) { return; }
     planKey = key;
     planLayer.clearLayers();
@@ -207,6 +259,10 @@
     if (p.scout_path.length) {
       L.polyline(p.scout_path, { color: COLORS.path, weight: 2, opacity: 0.9, interactive: false }).addTo(planLayer);
     }
+    if (p.pad && radius) {
+      L.circle(p.pad, { className: "pad-zone", radius: radius, color: COLORS.pad, weight: 2,
+        fillOpacity: 0.12, interactive: false }).addTo(planLayer);
+    }
     if (corners && corners.length === 4) {
       L.polygon(corners, { className: "placement-square", color: COLORS.pad, weight: 2,
         fillOpacity: 0.16, interactive: false }).addTo(planLayer);
@@ -218,6 +274,30 @@
       fitButton.disabled = !fieldBounds;
       fitField();
     }
+  }
+
+  function updateSeparation(state) {
+    var pad = state.pad;
+    document.getElementById("pad-holder").textContent = pad.holder
+      ? pad.holder + " · " + pad.holder_kind : "No pad holder";
+    document.getElementById("pad-queue").replaceChildren(...pad.queue.map(function (q) {
+      return el("li", null, q.drone + " · " + q.kind + " · waiting " + fmt(q.wait_s, 0, " s"));
+    }));
+    var positions = new Map();
+    state.drones.forEach(function (d) {
+      if (d.pos.lat !== null && d.pos.lon !== null) { positions.set(d.id, [d.pos.lat, d.pos.lon]); }
+    });
+    conflictLayer.clearLayers();
+    var rows = state.conflicts.active.map(function (c) {
+      if (positions.has(c.a) && positions.has(c.b)) {
+        L.polyline([positions.get(c.a), positions.get(c.b)], {
+          className: "conflict-line", color: "#ff3030", weight: 5, interactive: false
+        }).addTo(conflictLayer);
+      }
+      return el("li", null, "Conflict " + c.a + " / " + c.b + " · " + fmt(c.horiz_m, 1, " m horizontal")
+        + " · " + fmt(c.vert_m, 1, " m vertical") + (c.yielder ? " · " + c.yielder + " holds" : ""));
+    });
+    document.getElementById("conflicts").replaceChildren(...rows);
   }
 
   function issueList(cls, items) {
@@ -470,13 +550,13 @@
     lastAllowedSettings = allowed;
     var locked = settingsDoc ? settingsDoc.locked : false;
     var editable = allowed && !locked;
+    document.getElementById("settings-lock").textContent = locked ?
+      "Settings locked for this mission." :
+      (editable ? "Editable until Start." : "Not editable in the current mission state.");
     if (editable === settingsEditable) { return; }
     settingsEditable = editable;
     document.querySelectorAll("#settings-form input, #settings-form select, #settings-form button, " +
       ".presets input, .presets select, .presets button").forEach(function (e) { e.disabled = !editable; });
-    document.getElementById("settings-lock").textContent = locked ?
-      "Locked: settings cannot change after Start." :
-      (editable ? "Editable until Start." : "Not editable in the current mission state.");
   }
 
   function updateSettingsState(state) {
@@ -548,6 +628,12 @@
     h.appendChild(el("span", "role", d.role + " / sysid " + d.sysid));
     h.appendChild(el("span", "link-badge " + linkClass(d.link), "LINK " + linkText(d.link)));
     c.appendChild(h);
+    var badges = el("div", "fleet-status");
+    var health = d.health === "ok" ? "pass" : (d.health === "stale" ? "warn" : "fail");
+    badges.appendChild(el("strong", "check-status " + health, "Health " + d.health.toUpperCase()));
+    if (d.phase) { badges.appendChild(el("strong", "check-status", d.phase)); }
+    if (d.hold) { badges.appendChild(el("strong", "check-status warn", "HOLD · " + d.hold)); }
+    c.appendChild(badges);
     var dl = el("dl");
     addField(dl, "Mode", d.mode || "-");
     addField(dl, "Armed", d.armed ? "ARMED" : "disarmed");
@@ -657,12 +743,17 @@
     var report = state.diagnostics || { status: "pending", counts: {} };
     updatePlacement(report.placement || {});
     var loaded = ["LOADED", "READY"].indexOf(state.mission.state) >= 0;
+    var prepared = state.mission.state === "PREPARING" ||
+      (!placement.dataset.run && state.drones.some(function (d) { return d.checklist.length; }));
+    document.getElementById("checklist-h").textContent = prepared ? "Preparation checklist" : "Preflight diagnostics";
+    if (!loaded) { placement.disabled = true; }
     refresh.disabled = diagnosticBusy || !loaded;
     var summary = document.getElementById("diagnostic-summary");
     var counts = report.counts;
-    var text = loaded ? "Refresh to check this configuration." : "Load a mission to begin.";
-    if (report.status !== "pending") {
-      text = "Telemetry · " + (counts.pass || 0) + " passed · " + (counts.warn || 0)
+    var text = loaded ? "Refresh to check this configuration." :
+      (state.mission.state === "PREPARING" ? "Preparing the fleet…" : "Load a mission to begin.");
+    if (Object.keys(counts).length) {
+      text = (prepared ? "Prepare" : "Telemetry") + " · " + (counts.pass || 0) + " passed · " + (counts.warn || 0)
         + (counts.warn === 1 ? " warning · " : " warnings · ") + (counts.fail || 0) + " failed";
     }
     if (summary.textContent !== diagnosticLabels[report.status] + text) {
@@ -698,29 +789,37 @@
   }
 
   function updateMission(m) {
+    if (m.state !== missionState) { cancelConfirmation(); }
+    missionState = m.state;
     document.getElementById("mission-state").textContent = m.state;
+    document.getElementById("mission-countdown").textContent = m.countdown_s == null ? "" : Math.ceil(m.countdown_s) + " s";
     document.getElementById("mission-elapsed").textContent = mmss(m.elapsed_s);
+    document.getElementById("mission-limit").textContent = mmss(m.time_limit_s);
     var f = m.file || {};
     document.getElementById("mission-file").textContent = f.name ? f.name : "none loaded";
+    document.getElementById("mission-area").textContent = f.area_m2 == null ? "" : " · " + fmt(f.area_m2 / 10000, 2, " ha");
     var allowed = m.allowed_actions || [];
-    [["btn-load", "load"], ["btn-prepare", "prepare"], ["btn-start", "start"], ["btn-recall", "recall"],
-     ["btn-abort", "abort"]].forEach(function (pair) {
-      document.getElementById(pair[0]).disabled = allowed.indexOf(pair[1]) < 0;
+    ["load", "prepare", "start", "recall", "abort"].forEach(function (action) {
+      var button = document.getElementById("btn-" + action);
+      button.disabled = pending.has(action) || !allowed.includes(action);
+      if (button.disabled && confirmation && confirmation.button === button) { cancelConfirmation(); }
     });
   }
 
   function updateEvents(state) {
-    var ul = document.getElementById("events");
-    var rows = [];
-    (state.operator_log || []).forEach(function (e) { rows.push(e.t_wall + " " + e.action + ": " + e.message); });
-    (state.events || []).forEach(function (e) { rows.push(e.t_wall + " " + e.level + " " + e.source + ": " + e.message); });
-    rows = rows.slice(-50);
-    var text = rows.join("|");
-    if (ul.getAttribute("data-text") === text) { return; }
-    ul.setAttribute("data-text", text);
-    var frag = document.createDocumentFragment();
-    rows.forEach(function (r) { frag.appendChild(el("li", null, r)); });
-    ul.replaceChildren(frag);
+    function render(id, rows) {
+      var ul = document.getElementById(id);
+      var key = JSON.stringify(rows);
+      if (ul.dataset.key === key) { return; }
+      ul.dataset.key = key;
+      ul.replaceChildren(...rows.reverse().map(function (r) { return el("li", null, r); }));
+    }
+    render("operator-log", state.operator_log.map(function (e) {
+      return e.t_wall + " " + e.action + (e.ok ? " · " : " rejected · ") + e.message;
+    }));
+    render("events", state.events.map(function (e) {
+      return e.t_wall + " " + e.level + " " + e.source + " · " + e.message;
+    }));
   }
 
   function setGcsLink(ok, text) {
@@ -733,7 +832,9 @@
 
   // ------------------------------------------------------------------ polling
   function poll() {
-    fetch("/api/state", { cache: "no-store" })
+    var request = new AbortController();
+    var deadline = setTimeout(function () { request.abort(); }, 3000);
+    fetch("/api/state", { cache: "no-store", signal: request.signal })
       .then(function (r) { if (!r.ok) { throw new Error("HTTP " + r.status); } return r.json(); })
       .then(function (state) {
         setGcsLink(true, "GCS connected");
@@ -744,17 +845,24 @@
         drawPlan(state.plan, state.diagnostics && state.diagnostics.placement && state.diagnostics.placement.corners);
         renderPlanSummary(state);
         updateMap(state.drones);
+        updateSeparation(state);
         updateEvents(state);
         updateSettingsState(state);
       })
       .catch(function () {
+        cancelConfirmation();
+        document.querySelectorAll(".mission-actions button").forEach(function (b) { b.disabled = true; });
+        applySettingsEditable(false);
         refresh.disabled = true;
         updatePlacement({});
         document.getElementById("diagnostic-summary").replaceChildren(badge("pending"), "GCS unavailable");
         document.getElementById("checklists").replaceChildren();
         setGcsLink(false, "GCS SERVER NOT RESPONDING");
       })
-      .then(function () { setTimeout(poll, POLL_MS); });
+      .finally(function () {
+        clearTimeout(deadline);
+        setTimeout(poll, POLL_MS);
+      });
   }
 
   fetch("/api/tiles/info", { cache: "no-store" })
@@ -762,6 +870,7 @@
     .catch(function () { return null; })
     .then(function (info) {
       initMap(info);
+      initMissionActions();
       initLoad();
       initSettings();
       loadSettings();
