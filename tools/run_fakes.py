@@ -41,7 +41,8 @@ def udp_target(connection: str) -> tuple[str, int]:
     return host or "127.0.0.1", int(port)
 
 
-def fake_commands(cfg, *, time_scale=None, fw=None, record_dir=None, base_home=BASE_HOME) -> list[list[str]]:
+def fake_commands(cfg, *, time_scale=None, fw=None, record_dir=None, base_home=BASE_HOME,
+                  fake_companion=False) -> list[list[str]]:
     cmds = []
     for i, d in enumerate(cfg.drones):
         host, port = udp_target(d.connection)
@@ -50,6 +51,10 @@ def fake_commands(cfg, *, time_scale=None, fw=None, record_dir=None, base_home=B
                "--host", host, f"--home={lat:.7f},{lon:.7f}"]     # '=' form: a negative LAT is not an option
         if d.role == "scout":
             cmd += ["--companion-port", str(COMPANION_PORT)]
+            if fake_companion:
+                if host != "127.0.0.1":
+                    raise ConfigError("--fake-companion requires a 127.0.0.1 scout listener")
+                cmd += ["--fake-companion-id", str(d.companion_compid)]
         if time_scale is not None:
             cmd += ["--time-scale", str(time_scale)]
         if fw is not None:
@@ -66,10 +71,13 @@ def main(argv=None) -> int:
     ap.add_argument("--time-scale", type=float, default=None)
     ap.add_argument("--fw", choices=["4.6", "4.7"], default=None)
     ap.add_argument("--record-dir", default=None, help="each fake records received messages to DIR/<id>.jsonl")
+    ap.add_argument("--fake-companion", action="store_true",
+                    help="simulate the scout companion heartbeat on loopback only (no camera or detector)")
     a = ap.parse_args(argv)
     try:
         cfg = load_config(a.config)
-        cmds = fake_commands(cfg, time_scale=a.time_scale, fw=a.fw, record_dir=a.record_dir)
+        cmds = fake_commands(cfg, time_scale=a.time_scale, fw=a.fw, record_dir=a.record_dir,
+                             fake_companion=a.fake_companion)
     except ConfigError as e:
         print(f"config error: {e}", file=sys.stderr)
         return 2

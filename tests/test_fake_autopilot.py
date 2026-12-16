@@ -121,3 +121,34 @@ def test_record_writes_jsonl(tmp_path):
         gcs.close()
     lines = rec.read_text().splitlines()
     assert lines and '"type": "HEARTBEAT"' in lines[0]
+
+
+def test_fake_companion_is_opt_in_and_scout_only():
+    from conftest import FAKES_CONFIG
+    from gcs.config import load_config
+    from tools.run_fakes import fake_commands
+
+    cfg = load_config(FAKES_CONFIG)
+    assert all("--fake-companion-id" not in cmd for cmd in fake_commands(cfg))
+    for drone, cmd in zip(cfg.drones, fake_commands(cfg, fake_companion=True)):
+        args = fake_autopilot.parse_args(cmd[2:])
+        assert args.fake_companion_id == (drone.companion_compid if drone.role == "scout" else None)
+    with pytest.raises(ValueError, match="127.0.0.1"):
+        FakeAutopilot(host="192.0.2.1", fake_companion_id=191)
+
+
+def test_fake_companion_repeats_alongside_autopilot():
+    port = free_udp_port()
+    gcs = mavutil.mavlink_connection(f"udpin:127.0.0.1:{port}", source_system=255, source_component=190)
+    fake = FakeAutopilot(3, port, fake_companion_id=192).start()
+    try:
+        for _ in range(2):
+            assert _hb(gcs).get_srcComponent() == 1
+            hb = _hb(gcs)
+            assert hb.get_srcComponent() == 192
+            assert hb.type == mavutil.mavlink.MAV_TYPE_ONBOARD_CONTROLLER
+            assert hb.autopilot == mavutil.mavlink.MAV_AUTOPILOT_INVALID
+            assert hb.system_status == mavutil.mavlink.MAV_STATE_ACTIVE
+    finally:
+        fake.stop()
+        gcs.close()
