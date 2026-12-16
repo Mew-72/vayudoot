@@ -1,12 +1,16 @@
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from gcs.board_view import BoardView, EmptyBoard
 from gcs.events import Event
+from gcs.reporting.__main__ import generate
+from gcs.scout import ScoutPhase
 from gcs.session_log import SessionLog
+from gcs.vehicle import VehicleState
 
 
 def _lines(p: Path):
@@ -58,12 +62,37 @@ def test_unwritable_root_counts_errors_never_raises(tmp_path, caplog):
         s.close()
 
 
+def test_queued_telemetry_round_trip(tmp_path):
+    s = SessionLog(tmp_path)
+    folder = Path(s.path)
+    scout = VehicleState("scout", "scout", 1, lat=12.5, lon=78.4, t=30.0, mode="AUTO",
+                         armed=True, alt_rel_m=18.0, batt_pct=87, sats=12)
+    try:
+        s.track("scout", scout, ScoutPhase.SURVEY)
+        s.track("deliveryA", VehicleState("deliveryA", "delivery", 2), None)
+        assert s.flush()
+        assert len(_lines(folder / "telemetry.jsonl")) == 2
+        s.track("scout", replace(scout, lat=12.6, t=30.5, alt_rel_m=float("nan"), batt_pct=74), "RETURNING")
+    finally:
+        s.close()
+    first, missing, last = _lines(folder / "telemetry.jsonl")
+    assert first["t_wall"] and first["t_mono"] == 30.0 and first["phase"] == "SURVEY"
+    assert first["armed"] and first["mode"] == "AUTO" and first["alt_rel_m"] == 18 and first["sats"] == 12
+    assert missing["lat"] is missing["lon"] is last["alt_rel_m"] is None
+    assert s.write_errors == 0
+    summary = generate(folder, tmp_path)
+    assert summary["issues"] == []
+    assert summary["drones"] == {"scout": {"start": 87, "minimum": 74, "end": 74}, "deliveryA": None}
+    track, = json.loads((tmp_path / "mission.geojson").read_text())["features"]
+    assert track["properties"] == {"kind": "track", "drone": "scout"}
+    assert track["geometry"]["coordinates"] == [[78.4, 12.5], [78.4, 12.6]]
+
+
 def test_later_group_stubs():
     s = SessionLog.__new__(SessionLog)
-    for fn, args in ((s.track, ("scout", None, None)), (s.board, ({},)), (s.delivery, ({},)),
-                     (s.drop_accuracy, ({},))):
+    for fn in (s.board, s.delivery, s.drop_accuracy):
         with pytest.raises(NotImplementedError):
-            fn(*args)
+            fn({})
 
 
 def test_event_and_empty_board():

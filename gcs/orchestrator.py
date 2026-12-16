@@ -1,13 +1,7 @@
-"""Orchestrator control loop (design section 13).
+"""Mission lifecycle, operator inbox and publication of immutable dashboard snapshots.
 
-G1: control thread, operator inbox, tick() that refreshes snapshots, keeps 1 Hz trails, classifies link
-health and publishes an immutable PublishedState.
-G2 (review fixes #6, #9, #14): the pure mission_step for the IDLE/LOADED rows, ALLOWED_ACTIONS, and the
-operator commands load_mission / update_settings / load_preset / save_preset. Every operator command runs on
-the control thread (inbox), is gated by ALLOWED_ACTIONS before touching anything, and is written to the
-operator log with an op_id. A call that takes longer than 3 s returns 202 {"pending": true, "op_id"}; the
-command still runs and its result appears in the operator log under that op_id.
-Prepare/Start/Abort/Recall and the remaining mission_step rows arrive in G3.
+Only the control thread changes mission state. Preparation workers return snapshots
+through a queue and an executor handles per-vehicle requests outside the tick.
 """
 from __future__ import annotations
 
@@ -16,14 +10,18 @@ import queue
 import threading
 import time
 import uuid
-from collections import deque
+from collections import defaultdict, deque
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Callable
 
-from gcs import diagnostics
+from gcs import diagnostics, preflight
+from gcs.delivery_api import NullDeliveryManager, PassThroughConfirm
+from gcs.executor import ActionExecutor
+from gcs.mission_run import MissionRun, classify_mode_change
+from gcs.scout import ScoutPhase
 from gcs.board_view import EmptyBoard
 from gcs.events import Event
 from gcs.mission_file import MissionFileError, parse_mission_file
@@ -55,7 +53,7 @@ ALLOWED_ACTIONS: dict[MissionState, frozenset] = {
 }
 # operator API name -> mission_step command (update_settings, load/save preset are all "settings")
 COMMAND_OF = {"load_mission": "load", "update_settings": "settings", "load_preset": "settings",
-              "save_preset": "settings"}
+              "save_preset": "settings", "prepare": "prepare", "start": "start", "abort": "abort", "recall": "recall"}
 
 
 @dataclass(frozen=True)
@@ -81,16 +79,17 @@ class MissionInputs:
     scout_finished: bool = False
     work_remaining: bool = False
     internal_error: bool = False
+    countdown_s: float = 5.0
+    settings_hash: str | None = None
     time_limit_s: float = 1800.0
     recall_reserve_s: float = 180.0
 
 
 def mission_step(ctx: MissionCtx, inp: MissionInputs) -> tuple[MissionCtx, list[str], list[Event]]:
-    """Pure mission state machine. G2 rows: load (IDLE/LOADED/READY/COMPLETE -> LOADED) and settings
-    (IDLE stays IDLE; LOADED/READY -> LOADED on a change; preset save leaves the state unchanged).
+    """Pure mission state machine. A tick without an operator command advances automatic transitions.
     Commands not allowed in the current state leave it unchanged (the operator API rejects them first)."""
     st, cmd = ctx.state, inp.command
-    if cmd is None or cmd not in ALLOWED_ACTIONS[st]:
+    if cmd is not None and cmd not in ALLOWED_ACTIONS[st]:
         return ctx, [], []
     if cmd == "load":
         if not inp.load_ok:
@@ -104,7 +103,39 @@ def mission_step(ctx: MissionCtx, inp: MissionInputs) -> tuple[MissionCtx, list[
             ev = [Event("INFO", "mission", "READY -> LOADED (settings changed, re-planned)")] if st == S.READY else []
             return new, [], ev
         return ctx, [], []
-    return ctx, [], []          # prepare/start/abort/recall rows: G3
+
+    def transition(target, *actions, reason=None, level="INFO", **changes):
+        new = replace(ctx, state=target, since=inp.now, reason=reason, **changes)
+        message = f"{st.value} -> {target.value}" + (f" ({reason})" if reason else "")
+        return new, list(actions), [Event(level, "mission", message, {"state": target.value})]
+
+    if cmd == "prepare" and inp.settings_ok and inp.plan_ok:
+        return transition(S.PREPARING, settings_hash=None)
+    if st == S.PREPARING and inp.prepare_done:
+        if inp.prepare_ok:
+            return transition(S.READY, settings_hash=inp.settings_hash)
+        return transition(S.LOADED, reason="preparation failed", level="WARNING")
+    if cmd == "start" and inp.start_precheck_ok:
+        return transition(S.COUNTDOWN, "LOCK", countdown_end=inp.now + inp.countdown_s)
+    if st == S.COUNTDOWN:
+        if cmd in ("abort", "recall") or inp.internal_error:
+            return transition(S.READY, "UNLOCK", reason=cmd or "countdown cancelled", countdown_end=None)
+        if ctx.countdown_end is not None and inp.now >= ctx.countdown_end:
+            return transition(S.RUNNING, "LAUNCH_SCOUT", start_t=inp.now, countdown_end=None)
+    if cmd == "abort":
+        return transition(S.EMERGENCY, "LAND_ALL", reason="abort", level="CRITICAL")
+    if st == S.RUNNING:
+        if inp.internal_error:
+            return transition(S.RECALLING, "RTL_ALL", reason="gcs_internal_error", level="CRITICAL")
+        if cmd == "recall":
+            return transition(S.RECALLING, "RTL_ALL", reason="recall")
+        if ctx.start_t is not None and inp.now - ctx.start_t >= inp.time_limit_s - inp.recall_reserve_s:
+            return transition(S.RECALLING, "RTL_ALL", reason="time")
+        if inp.all_down and inp.scout_finished and not inp.work_remaining:
+            return transition(S.COMPLETE)
+    if st in (S.RECALLING, S.EMERGENCY) and inp.all_down:
+        return transition(S.COMPLETE, reason=ctx.reason)
+    return ctx, [], []
 
 
 def link_health(status: LinkStatus) -> str:
@@ -117,18 +148,36 @@ def _wall() -> str:
 
 class Orchestrator:
     def __init__(self, cfg, fleet, store: SettingsStore | None = None, board=None, session: SessionLog | None = None,
-                 *, executor=None, clock: Callable[[], float] = time.monotonic, tick_hz: float = 5.0,
+                 *, executor=None, confirm_hook=None, delivery_factory=NullDeliveryManager.factory,
+                 clock: Callable[[], float] = time.monotonic, tick_hz: float = 5.0,
                  session_factory: Callable[[], SessionLog] | None = None):
         self.cfg, self.fleet = cfg, fleet
         self.store = store if store is not None else SettingsStore(cfg)
         self.board = board if board is not None else EmptyBoard()
         self.session = session
         self._session_factory = session_factory or (lambda: SessionLog(cfg.resolve(cfg.gcs.session_root)))
-        self.executor = executor
+        self._expected = queue.SimpleQueue()
+        self.executor = executor or ActionExecutor(fleet, self._commanded, clock)
+        if isinstance(executor, ActionExecutor):
+            previous_callback = executor.on_commanded_mode
+
+            def notify(did, mode, when):
+                self._commanded(did, mode, when)
+                previous_callback(did, mode, when)
+
+            executor.on_commanded_mode = notify
+        self.confirm_hook = confirm_hook or PassThroughConfirm()
+        self.delivery_factory = delivery_factory
+        self.run: MissionRun | None = None
+        self._prepare_progress = queue.SimpleQueue()
+        self._preparing = None
+        self._prepare_thread = None
         self._clock = clock
         self._period = 1.0 / tick_hz
         self._inbox: queue.Queue = queue.Queue()
         self._handlers: dict[str, Callable[..., OpResult]] = {
+            "prepare": self._op_prepare, "start": self._op_start,
+            "abort": lambda: self._interrupt("abort"), "recall": lambda: self._interrupt("recall"),
             "diagnostics": self._op_diagnostics, "placement": self._op_placement,
             "load_mission": self._op_load, "update_settings": self._op_update_settings,
             "load_preset": self._op_load_preset, "save_preset": self._op_save_preset}
@@ -162,6 +211,9 @@ class Orchestrator:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self._prepare_thread:
+            self._prepare_thread.join()
+        self.executor.close()
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -261,12 +313,12 @@ class Orchestrator:
         if ctx.state != prev:
             log.info("mission %s -> %s", prev.value, ctx.state.value)
 
-    def _replan(self) -> None:
+    def _replan(self, homes=None) -> None:
         if self.mission_file is None:
             self.plan, self.plan_error = None, None
             return
         try:
-            self.plan = build_plan(self.mission_file, self.store.current(), self.cam, None, scout_id=self.scout_id)
+            self.plan = build_plan(self.mission_file, self.store.current(), self.cam, homes, scout_id=self.scout_id)
             self.plan_error = None
         except PlanError as e:
             self.plan = None
@@ -303,7 +355,7 @@ class Orchestrator:
         self._checklists = checks
 
     def _op_placement(self, run_id: str, confirmed: bool) -> OpResult:
-        if not self._checklists or run_id != self._placement["run_id"] or self._ctx.state not in (S.LOADED, S.READY):
+        if not self._placement or run_id != self._placement["run_id"] or self._ctx.state not in (S.LOADED, S.READY):
             res = OpResult(False, 409, "Diagnostics changed. Review the current placement.")
         else:
             self._placement = dict(self._placement, confirmed=confirmed)
@@ -343,6 +395,10 @@ class Orchestrator:
             self._new_session(now)
         self._step(MissionInputs(now=now, command="load", load_ok=True))
         self._checklists, self._placement = {}, {}
+        if self.run:
+            for did in self.run.override:
+                self.executor.set_commandable(did, True)
+            self.run = None
         self.mission_file = mf
         self._replan()
         self._write_mission_json()
@@ -412,13 +468,182 @@ class Orchestrator:
             return None
         return self._settings_result("save_preset", {"name": name}, save, False, ok_code=201)
 
+    def prepare(self):
+        return self.call("prepare")
+
+    def start_mission(self):
+        return self.call("start", {"confirm": True})
+
+    def abort(self):
+        return self.call("abort")
+
+    def recall(self):
+        return self.call("recall")
+
+    def _reply(self, op, message, code=202, **data):
+        data["state"] = self._ctx.state.value
+        if code >= 400:
+            data["detail"] = message
+        res = OpResult(code < 400, code, message, data)
+        self._log_op(op, res, {})
+        return res
+
+    def _op_prepare(self):
+        if gated := self._gate("prepare", {}):
+            return gated
+        snaps = self.fleet.snapshots()
+        self._checklists, self._placement = {}, {}
+        self._replan({k: v.home for k, v in snaps.items()})
+        self._write_mission_json()
+        settings = self.store.current()
+        errors = [{"code": e.rule, "message": e.message} for e in self.store.report().errors]
+        if self.plan_error:
+            errors.append(self.plan_error)
+        else:
+            errors.extend(self._plan_doc()["validation"]["errors"])
+        if not errors:
+            # Do not start writes on any link if another drone has missing or stale
+            # telemetry. The companion check follows stream configuration in Prepare.
+            checks, _ = diagnostics.evaluate(self.cfg, snaps, self.plan, settings)
+            errors = [{"code": "TELEMETRY", "message": f"{did}: {i.label} ({i.detail})"}
+                      for did, c in checks.items() for i in c.items
+                      if i.status == "fail" and i.id != "companion"]
+        if errors:
+            self._step(MissionInputs(self._clock(), command="settings", settings_changed=True))
+            return self._reply("prepare", "; ".join(e["message"] for e in errors), 409,
+                               error=errors[0]["code"], errors=errors)
+
+        # Capture a single plan. Progress crosses to the control thread via the queue.
+        plan = self.plan
+        done = Future()
+
+        def prepare_worker():
+            try:
+                done.set_result(preflight.prepare_fleet(
+                    self.fleet, self.cfg, settings, plan,
+                    on_progress=lambda k, c: self._prepare_progress.put((k, c))))
+            except Exception as exc:
+                done.set_exception(exc)
+
+        self._prepare_progress = queue.SimpleQueue()
+        self._prepare_thread = threading.Thread(target=prepare_worker, name="fleet-prepare", daemon=True)
+        self._prepare_thread.start()
+        self._preparing = done
+        self._step(MissionInputs(self._clock(), command="prepare", settings_ok=True, plan_ok=True))
+        return self._reply("prepare", "Preparation started")
+
+    def _poll_prepare(self, now):
+        if self._preparing is None:
+            return
+        checks = self._checklists.copy()
+        while not self._prepare_progress.empty():
+            did, checklist = self._prepare_progress.get_nowait()
+            checks[did] = checklist
+        self._checklists = checks
+        if not self._preparing.done():
+            return
+        try:
+            self._checklists, before = self._preparing.result()
+        except Exception as exc:
+            self._event(Event("ERROR", "prepare", str(exc)))
+            self._checklists, before = {}, {}
+        self._preparing = None
+        self.session.write_json("checklist.json", {k: c.to_dict() for k, c in self._checklists.items()})
+        self.session.write_json("params_before.json", before)
+        ok = all(d.id in self._checklists and self._checklists[d.id].passed
+                 and d.id in self.plan.homes_ll for d in self.cfg.drones)
+        self._step(MissionInputs(now, prepare_done=True, prepare_ok=ok, settings_hash=self.plan.settings_hash))
+
+    def _start_errors(self, snaps):
+        if not self.plan or self._ctx.settings_hash != self.store.snapshot_hash():
+            return ["Plan or settings changed. Prepare again."]
+        checks, _ = diagnostics.evaluate(self.cfg, snaps, self.plan, self.store.current())
+        errors = [f"{k}: {i.label} ({i.detail})" for k, c in checks.items() for i in c.items if i.status == "fail"]
+        for did, home in self.plan.homes_ll.items():
+            if did in snaps and snaps[did].home and tuple(snaps[did].home[:2]) != home:
+                errors.append(f"{did}: home changed. Prepare again.")
+        return errors
+
+    def _op_start(self, confirm=False):
+        if gated := self._gate("start", {}):
+            return gated
+        if confirm is not True:
+            return self._reply("start", "Confirm start first", 400, error="CONFIRM_REQUIRED")
+        errors = self._start_errors(self.fleet.snapshots())
+        if errors:
+            return self._reply("start", "; ".join(errors), 409, error="PRECHECK_FAILED", errors=errors)
+        settings = self.store.current()
+        self._step(MissionInputs(self._clock(), command="start", start_precheck_ok=True,
+                                 countdown_s=settings["start_countdown_s"]))
+        self.session.write_json("settings_locked.json", settings)
+        return self._reply("start", "Countdown started")
+
+    def _interrupt(self, cmd):
+        if gated := self._gate(cmd, {}):
+            return gated
+        self._step(MissionInputs(self._clock(), command=cmd))
+        return self._reply(cmd, f"{cmd} accepted")
+
+    def _commanded(self, did, mode, when):
+        self._expected.put((did, mode, when))
+
+    def _advance(self, now, snaps, health, commandable):
+        if self._ctx.state == S.PREPARING:
+            self._poll_prepare(now)
+            return
+        if self._ctx.state == S.COUNTDOWN:
+            errors = self._start_errors(snaps)
+            if errors:
+                self._event(Event("WARNING", "start", "; ".join(errors)))
+                self._step(MissionInputs(now, command="abort"))
+                return
+            if now < self._ctx.countdown_end:
+                return
+            delivery = self.delivery_factory(self.cfg, self.board, self.plan, self.store.current(),
+                                             self.confirm_hook, self.session, self._clock)
+            self.run = MissionRun(self.plan, snaps, self.executor, self.board, delivery, self._event, self.session)
+            self._step(MissionInputs(now))
+        run = self.run
+        if run is None:
+            return
+        if self._ctx.state == S.COMPLETE:
+            for did in run.override:
+                health[did], commandable[did] = "override", False
+            return
+        results = defaultdict(list)
+        for r in self.executor.drain_results():
+            results[r.drone_id].append(r)
+            if not r.ok:
+                self._event(Event("WARNING" if r.detail in ("preempted", "flushed", "superseded") else "ERROR",
+                                  r.drone_id, f"{r.kind}: {r.detail}"))
+        while not self._expected.empty():
+            did, mode, when = self._expected.get_nowait()
+            run.expected[did] = (mode, when)
+        run.observe(snaps, health, commandable, now)
+        self._step(MissionInputs(
+            now, all_down=run.all_down(snaps), scout_finished=run.scout.phase in (ScoutPhase.OUT, ScoutPhase.LANDED),
+            work_remaining=(self._ctx.state == S.RUNNING and
+                            self.board.work_remaining(run.delivery.capable_ids())),
+            time_limit_s=run.settings["time_limit_s"], recall_reserve_s=run.settings["recall_reserve_s"]))
+        if self._ctx.state == S.COMPLETE:
+            self.board.finalize("mission ended", now)
+            for did, snap in snaps.items():
+                self.session.track(did, snap, "COMPLETE")
+            self.session.write_json("summary.json", {"status": "COMPLETE", "reason": self._ctx.reason,
+                                                     "duration_s": now - self._ctx.start_t,
+                                                     "unaccounted": sorted(run.unaccounted), "board": self.board.stats()})
+            return
+        if self._ctx.state in (S.RECALLING, S.EMERGENCY):
+            self._ctx = run.fleet_action(self._ctx, snaps, commandable)
+        run.advance(self._ctx, snaps, results, health, commandable, now)
+
     # ------------------------------------------------------------------ tick
     def tick(self, now: float | None = None) -> None:
         now = self._clock() if now is None else now
         try:
             self._drain_inbox()
             snaps = self.fleet.snapshots()
-            if self._checklists:
+            if self._placement and self._ctx.state in (S.LOADED, S.READY):
                 try:
                     self._update_diagnostics(snaps)
                 except Exception:
@@ -434,7 +659,12 @@ class Orchestrator:
                     self._trail_t[did] = now
             health = {did: link_health(s.link_status) for did, s in snaps.items()}
             commandable = {did: s.link_status != LinkStatus.SYSID_MISMATCH for did, s in snaps.items()}
+            self._advance(now, snaps, health, commandable)
+            run = self.run
             self._pub = PublishedState(
+                scout=run.scout if run else None, deconf=run.deconf if run else None,
+                delivery=run.delivery.states() if run else {}, deliveries=run.delivery.deliveries() if run else (),
+                progress={"unaccounted": sorted(run.unaccounted)} if run else {},
                 t=now, wall=_wall(), mission=self._ctx, mission_file=self.mission_file, snaps=snaps,
                 plan=self.plan, plan_error=self.plan_error, health=health, commandable=commandable,
                 trails={did: tuple(tr) for did, tr in self._trails.items()},
@@ -446,10 +676,17 @@ class Orchestrator:
         except Exception:
             self._errors += 1
             log.exception("control tick failed (%d in a row)", self._errors)
+            if self._errors == 3 and self._ctx.state in (S.RUNNING, S.COUNTDOWN):
+                self._step(MissionInputs(now, internal_error=True))
+            if self.run and self._ctx.state in (S.RECALLING, S.EMERGENCY):
+                try:
+                    self._ctx = self.run.fleet_action(self._ctx, self.run.previous, self._pub.commandable)
+                except Exception:
+                    log.exception("Could not dispatch emergency requests")
 
     def published(self) -> PublishedState:
         return self._pub
 
 
 __all__ = ["Orchestrator", "OpResult", "MissionCtx", "MissionState", "PublishedState", "MissionInputs",
-           "mission_step", "ALLOWED_ACTIONS", "link_health"]
+           "mission_step", "classify_mode_change", "ALLOWED_ACTIONS", "link_health"]

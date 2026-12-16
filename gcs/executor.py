@@ -9,7 +9,8 @@ One priority queue and (with threads=True) one worker thread per drone:
   replaces a queued priority-0 action ("superseded"). It sets the drone's `preempt` flag: an in-flight LAUNCH
   stops between its steps and an in-flight RTL between its retries ("preempted"). SERVO_CYCLE is never
   preempted: a released kit is always followed by the hold PWM and the result is always reported.
-- set_commandable(id, False) clears the queue ("not commandable") and rejects later submits with a result.
+- set_commandable(id, False) clears the queue ("not commandable"), stops further launch/mission steps and
+  mode retries, and rejects later submits with a result.
 - Every submitted action yields exactly one ActionResult (drain_results on the control thread).
 - SERVO_CYCLE drop_ids are remembered; a second cycle with the same drop_id is rejected ("duplicate drop_id"),
   the second layer of the once-per-kit guarantee.
@@ -104,7 +105,7 @@ class ActionExecutor:
             q = self._qs.get(drone_id)
             if q is None:
                 q = self._qs[drone_id] = _DroneQ()
-                if self._threads:
+                if self._threads and not self._stop.is_set():
                     q.thread = threading.Thread(target=self._worker, args=(drone_id, q), daemon=True,
                                                 name=f"exec-{drone_id}")
                     q.thread.start()
@@ -122,7 +123,7 @@ class ActionExecutor:
         for a in actions:
             q = self._q(a.drone_id)
             with q.cond:
-                if not q.commandable:
+                if not q.commandable or self._stop.is_set():
                     self._result(a, False, "not commandable")
                     log.warning("%s: %s dropped, drone not commandable", a.drone_id, a.kind)
                     continue
@@ -154,6 +155,7 @@ class ActionExecutor:
         with q.cond:
             q.commandable = bool(allowed)
             if not allowed:
+                q.preempt.set()
                 for _, _, a in q.items:
                     self._result(a, False, "not commandable")
                 q.items = []
@@ -170,11 +172,12 @@ class ActionExecutor:
 
     def _pop(self, q: _DroneQ) -> Action | None:
         with q.cond:
-            if not q.items:
+            if not q.items or self._stop.is_set():
                 return None
             _, _, a = q.items.pop(0)
-            if a.priority == 0:
-                q.preempt.clear()
+            # An override can clear a queued RTL. Its cancellation should
+            # affect only the old action, never a subsequent mission.
+            q.preempt.clear()
             q.busy = True
             return a
 
@@ -201,13 +204,14 @@ class ActionExecutor:
     def close(self) -> None:
         self._stop.set()
         with self._qs_lock:
-            qs = list(self._qs.values())
-        for q in qs:
-            with q.cond:
-                q.cond.notify_all()
-        for q in qs:
+            qs = list(self._qs.items())
+        for drone_id, _ in qs:
+            self.set_commandable(drone_id, False)
+        for _, q in qs:
             if q.thread is not None and q.thread is not threading.current_thread():
-                q.thread.join(timeout=2.0)
+                # The owner closes the links next. Allow bounded in-flight
+                # calls to finish, including restoration of the servo hold.
+                q.thread.join()
 
     # ------------------------------------------------------------------ execution
     def _run(self, a: Action, q: _DroneQ) -> None:
@@ -218,21 +222,19 @@ class ActionExecutor:
         except Exception as e:                       # every action yields one result, even on bugs
             log.exception("%s %s raised", a.drone_id, a.kind)
             ok, detail, data = False, f"{type(e).__name__}: {e}", {}
-        finally:
-            with q.cond:
-                q.busy = False
-        self._result(a, ok, detail, data)
+        with q.cond:
+            self._result(a, ok, detail, data)
+            q.busy = False
 
     def _mode(self, link, drone_id: str, mode: str, timeout: float = 5.0) -> bool:
         self.on_commanded_mode(drone_id, mode, self._clock())
         return link.set_mode(mode, timeout=timeout)
 
     def _mode_retry(self, link, a: Action, q: _DroneQ, mode: str, preemptible: bool):
-        self.on_commanded_mode(a.drone_id, mode, self._clock())
         for i in range(MODE_ATTEMPTS):
-            if preemptible and q.preempt.is_set():
+            if not q.commandable or (preemptible and q.preempt.is_set()):
                 return False, "preempted", {"attempts": i}
-            if link.set_mode(mode, timeout=MODE_ATTEMPT_S):
+            if self._mode(link, a.drone_id, mode, timeout=MODE_ATTEMPT_S):
                 return True, "", {"attempts": i + 1}
         return False, f"{mode} not confirmed after {MODE_ATTEMPTS} attempts", {"attempts": MODE_ATTEMPTS}
 
@@ -266,6 +268,8 @@ class ActionExecutor:
     def _do_mission_start(self, link, a, q):
         if not link.set_mission_current(int(a.args.get("seq", 1))):
             return False, "MISSION_SET_CURRENT not confirmed", {}
+        if q.preempt.is_set():
+            return False, "preempted", {}
         if not self._mode(link, a.drone_id, "AUTO"):
             return False, "AUTO not confirmed", {}
         return True, "", {}
@@ -284,6 +288,8 @@ class ActionExecutor:
             return False, "no position", {}
         if snap.mode != "GUIDED" and not self._mode(link, a.drone_id, "GUIDED"):
             return False, "GUIDED not confirmed", {}
+        if q.preempt.is_set():
+            return False, "preempted", {}
         ok = link.hold_position()
         return bool(ok), "" if ok else "not sent", {}
 
@@ -295,24 +301,37 @@ class ActionExecutor:
                                                     "hold_acked": False, "t_release": None}
             self._drop_ids.add(drop_id)
         ch = int(a.args["channel"])
+        release_pwm, hold_pwm = int(a.args["release_pwm"]), int(a.args["hold_pwm"])
+        dwell = float(a.args.get("dwell_s", 1.0))
         release_sent = release_acked = hold_acked = False
         t_release = None
+        error = None
+        try:
+            for _ in range(SERVO_TRIES):
+                started = self._clock()
+                r = link.set_servo(ch, release_pwm)
+                if _sent(r) and not release_sent:
+                    release_sent = True
+                    t_release = started
+                if r.accepted:
+                    release_acked = True
+                    break
+            if release_sent:
+                self._sleep(dwell)
+        except Exception as exc:
+            # Recover hold even if a release retry or the dwell failed.
+            error = f"{type(exc).__name__}: {exc}"
         for _ in range(SERVO_TRIES):
-            r = link.set_servo(ch, int(a.args["release_pwm"]))
-            if _sent(r):
-                release_sent = True
-                t_release = t_release or self._clock()
-            if r.accepted:
-                release_acked = True
-                break
-        if release_sent:
-            self._sleep(float(a.args.get("dwell_s", 1.0)))
-        for _ in range(SERVO_TRIES):
-            if link.set_servo(ch, int(a.args["hold_pwm"])).accepted:
-                hold_acked = True
-                break
+            try:
+                if link.set_servo(ch, hold_pwm).accepted:
+                    hold_acked = True
+                    break
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
         data = {"release_sent": release_sent, "release_acked": release_acked, "hold_acked": hold_acked,
                 "t_release": t_release}
+        if error:
+            return False, error, data
         if not release_sent:
             return False, "release not sent (link down)", data
         if not release_acked:

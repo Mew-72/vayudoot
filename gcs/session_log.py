@@ -1,4 +1,4 @@
-"""GCS session folder writer (design section 20; G2 part: events, operator log, JSON documents).
+"""GCS session folder writer (events, operator log, telemetry, conflicts and JSON documents).
 
 One folder per mission: <root>/session_gcs_YYYYmmdd_HHMMSS/ (matches the session_*/ gitignore). A writer
 thread drains a queue and flushes every second. A write failure (disk full, folder removed, unwritable root)
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import queue
 import threading
@@ -105,10 +106,19 @@ class SessionLog:
         """Create an (empty) file now, so the session shows it even if nothing is ever logged there."""
         self._q.put(("touch", name, None))
 
-    # later groups (G5): tracks.csv, board_history.jsonl, deliveries.jsonl, drop_accuracy.csv
-    def track(self, drone_id, snap, phase):
-        raise NotImplementedError("session tracks arrive in G5")
+    def track(self, drone_id: str, snap, phase) -> dict:
+        """Queue one vehicle snapshot for the offline report, keeping wall and monotonic time separate."""
+        rec = {"t_wall": _wall(), "t_mono": snap.t, "drone": drone_id, "lat": snap.lat, "lon": snap.lon,
+               "alt_rel_m": snap.alt_rel_m, "mode": snap.mode, "armed": snap.armed, "batt_pct": snap.batt_pct,
+               "sats": snap.sats, "phase": phase}
+        # A non-finite sensor value must not invalidate the entire JSON line.
+        for key, value in rec.items():
+            if isinstance(value, float) and not math.isfinite(value):
+                rec[key] = None
+        self._q.put(("jsonl", "telemetry.jsonl", rec))
+        return rec
 
+    # later groups: board_history.jsonl, deliveries.jsonl, drop_accuracy.csv
     def board(self, entry):
         raise NotImplementedError("board history arrives in G5")
 

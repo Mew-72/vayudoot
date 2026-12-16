@@ -50,6 +50,16 @@ Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/). Wait for Scout, Delivery 
 4. Choose **Refresh diagnostics** and expand each drone's results. The summary counts checks, so a single drone can have multiple warnings. With the default fakes, expect **Scout → Companion** to fail because the demo does not send companion heartbeats. The other two vehicles can pass. Leave **Physical placement** pending in this laptop exercise. Changing settings or reloading a mission resets the checks. See [diagnostics](preflight/README.md) for status details.
 5. Stop the fake fleet with Ctrl+C in the second terminal. After the three-second heartbeat timeout, check for stale links. Treat retained positions as last known. Restart the fake fleet to observe recovery while the browser remains connected to the dashboard.
 
+## Rehearse the mission controls
+
+Use only the loopback setup above with `--fake-companion`. The fake vehicles support a Scout survey and simulated return. The delivery vehicles stay on the pad. The web interface has no login. Keep it on the laptop's loopback address.
+
+1. Load [square.kml](../tests/fixtures/missions/square.kml). Check the filename and wait for all three links. **Refresh diagnostics** reads telemetry. **Prepare** can write parameters, fence and mission data to the connected controllers.
+2. Select **Prepare**. Review the per-vehicle results while the dashboard shows **PREPARING**. A failed preparation returns to **LOADED**. Review the errors before trying again. A successful preparation shows **READY**. Changing settings invalidates that preparation.
+3. Select **Start** twice within three seconds. Settings lock during **COUNTDOWN**. Confirm **Recall all** or **Abort** during the countdown to return to **READY** and unlock settings. A failed start check also cancels the countdown.
+4. Once **RUNNING**, watch the Scout phase, pad holder, queue, conflict lines and event log. In the simulation, let the survey finish or confirm **Recall all** to exercise the return sequence. On a separate run, confirm **Abort** to test the **EMERGENCY** path. Each confirmation expires after three seconds. Escape cancels a pending confirmation.
+5. Check the event log and final state. **COMPLETE** may include a vehicle marked unaccounted for after prolonged link loss. Review the list and session files. Loading another mission after completion opens a new session and unlocks settings.
+
 ## Read the offline map
 
 Choose **Fit field** after panning or zooming to return to the boundary. The automatic view stops at zoom 18. Manual zoom goes to 22. Use the metric scale to judge distances.
@@ -58,7 +68,7 @@ The imagery indicator describes the center of the map. Nearby areas can have dif
 
 ## What the demo can show
 
-The fake configuration supplies no video or detection feed. The server uses an empty mission board. Zero survivor and delivery counts give no evidence of search coverage. Prepare, Start, Recall all and Abort are unavailable in this dashboard build. A diagnostics pass describes the sampled data only.
+The fake configuration supplies no video or detection feed. The server uses an empty mission board. Zero survivor and delivery counts give no evidence of search coverage. A diagnostics pass describes the sampled data only.
 
 ## Troubleshooting
 
@@ -71,4 +81,4 @@ The fake configuration supplies no video or detection feed. The server uses an e
 
 ## Finish and review
 
-Press Ctrl+C in both terminals. Closing the browser leaves both processes running. The first successful mission load creates a `session_gcs_YYYYMMDD_HHMMSS/` directory beside the fake configuration. Review `mission.json`, `events.jsonl` and `operator_log.jsonl` there. For an offline HTML review, follow the [reporting guide](reporting.md) using that directory as the session path.
+Press Ctrl+C in both terminals. Closing the browser leaves both processes running. The first successful mission load creates a `session_gcs_YYYYMMDD_HHMMSS/` directory beside the fake configuration. Review `mission.json`, `events.jsonl` and `operator_log.jsonl` there. Preparation adds `checklist.json` and `params_before.json`. A run also records `settings_locked.json`, `telemetry.jsonl`, `conflicts.jsonl` and a final `summary.json`. For an offline HTML review, follow the [reporting guide](reporting.md) using that directory as the session path.

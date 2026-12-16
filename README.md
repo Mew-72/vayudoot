@@ -12,10 +12,14 @@ python -m gcs --config gcs_config.fakes.json
 In a second terminal using the same environment, run the fake fleet.
 
 ```sh
-python tools/run_fakes.py --config gcs_config.fakes.json
+python tools/run_fakes.py --config gcs_config.fakes.json --fake-companion
 ```
 
 Open [the local dashboard](http://127.0.0.1:8000/), choose **Load mission** and select [square.csv](tests/fixtures/missions/square.csv). See [diagnostics](docs/preflight/README.md), [offline reporting](docs/reporting.md) and [tests](docs/testing.md) for details.
+
+For a local G3 rehearsal, follow [the simulated mission walkthrough](docs/gcs-dashboard.md#rehearse-the-mission-controls). The companion flag supplies a simulated heartbeat only. Leave it off to test the missing companion check.
+
+**Use the fake configuration for this walkthrough.** Prepare writes configuration and mission data to the connected controllers. Start can initiate flight. The controls have been exercised with local fakes only.
 
 The older single-Scout demo below runs a separate server on the same default port. Keep it stopped during this rehearsal.
 

@@ -32,7 +32,15 @@ body {
 }
 .mission-bar h1 { font-size: 16px; margin: 0 8px 0 0; }
 .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
-.mission-actions { display: flex; gap: 6px; margin-left: auto; }
+.mission-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.mission-timer, #mission-countdown { font-variant-numeric: tabular-nums; }
+#mission-countdown { color: var(--warn); }
+.mission-file, .op-status, .panel { overflow-wrap: anywhere; }
+.mission-file { max-width: 32ch; }
+#btn-start, #btn-abort { min-width: 9em; }
+#btn-recall { min-width: 10.5em; }
+button.confirm { background: var(--warn); color: var(--bg); font-weight: 600; }
+button.danger.confirm { background: var(--bad); }
 
 button {
   font: inherit;
@@ -90,6 +98,11 @@ button:focus-visible, [tabindex]:focus-visible { outline: 3px solid var(--focus)
 .warnings li { color: var(--warn); padding: 2px 0; }
 .warnings li.none { color: var(--muted); }
 .events li { color: var(--muted); font-size: 12px; padding: 1px 0; }
+.events { max-height: 13em; overflow-y: auto; margin-bottom: 8px; }
+.events:empty::before { content: "No entries yet"; color: var(--muted); }
+#pad-queue { margin: 0; padding-left: 20px; color: var(--muted); }
+#conflicts li { color: var(--bad); }
+.fleet-status { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; }
 
 .card {
   background: var(--panel-2);
@@ -160,6 +173,8 @@ dl.estimates dd { margin: 0; font-variant-numeric: tabular-nums; }
 .swatch.fence { border-color: #ff1744; border-top-style: dashed; }
 .swatch.safe { border-color: #40a9ff; border-top-style: dotted; }
 .swatch.path { border-color: #ffffff; }
+.swatch.pad { border-color: #e040fb; }
+.swatch.conflict { border-color: #ff3030; }
 
 /* settings tab */
 .presets { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin: 4px 0 6px; }
@@ -190,7 +205,7 @@ input:disabled, select:disabled { color: #8792a0; }
 
 @media (max-width: 800px) {
   .layout { flex-direction: column; }
-  .map-wrap { height: 50vh; flex: none; }
+  .map-wrap { height: 45%; flex: none; }
   .side { width: 100%; max-width: none; }
 }
 

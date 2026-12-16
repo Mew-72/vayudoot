@@ -8,12 +8,12 @@ from __future__ import annotations
 from typing import Any
 
 from gcs.diagnostics import summary
-from gcs.published import PublishedState
+from gcs.published import MissionState, PublishedState
 from gcs.vehicle import LinkStatus, VehicleState
 
 SCHEMA = 1
 MAV_STATE_ACTIVE = 4
-BATT_WARN_PCT = 30          # fixed card warning until the settings model (G2) supplies batt_return_pct
+BATT_WARN_PCT = 30
 MIN_FIX = 3
 
 
@@ -27,7 +27,7 @@ def companion_label(status: int | None) -> str | None:
     return "active" if status == MAV_STATE_ACTIVE else "standby"
 
 
-def drone_warnings(d, s: VehicleState | None) -> list[str]:
+def drone_warnings(d, s: VehicleState | None, batt_return_pct: int = BATT_WARN_PCT) -> list[str]:
     if s is None:
         return ["no data yet"]
     w = []
@@ -45,7 +45,7 @@ def drone_warnings(d, s: VehicleState | None) -> list[str]:
     if st in (LinkStatus.OK, LinkStatus.STALE):
         if s.gps_fix < MIN_FIX:
             w.append(f"no 3D GPS fix (fix {s.gps_fix})")
-        if 0 <= s.batt_pct < BATT_WARN_PCT:
+        if 0 <= s.batt_pct < batt_return_pct:
             w.append(f"battery low ({s.batt_pct}%)")
         if s.rc_present and s.rc_healthy is False:
             w.append("RC failsafe (transmitter off?)")
@@ -86,11 +86,12 @@ def drone_section(d, pub: PublishedState, videos: dict | None) -> dict:
         "battery": {"pct": s.batt_pct if s and s.batt_pct >= 0 else None,
                     "volt": _r(s.batt_v, 2) if s and s.batt_v >= 0 else None},
         "gps": {"fix": s.gps_fix if s else None, "sats": s.sats if s else None, "hdop": _r(s.hdop, 2) if s else None},
-        "phase": None, "health": pub.health.get(d.id, "lost"), "commandable": bool(pub.commandable.get(d.id, False)),
-        "hold": None,
+        "phase": pub.scout.phase.value if d.role == "scout" and pub.scout else None,
+        "health": pub.health.get(d.id, "lost"), "commandable": bool(pub.commandable.get(d.id, False)),
+        "hold": pub.deconf.holds.get(d.id) if pub.deconf else None,
         "kits": {"total": d.kit_capacity, "left": d.kit_capacity},
         "job": None, "queue": [],
-        "warnings": drone_warnings(d, s), "trail": trail,
+        "warnings": drone_warnings(d, s, pub.settings.get("batt_return_pct", BATT_WARN_PCT)), "trail": trail,
         "checklist": [i.to_dict() for i in checklist.items] if checklist else [],
         "video": vid,
     }
@@ -101,8 +102,9 @@ def mission_section(pub: PublishedState) -> dict:
     mf = pub.mission_file
     limit = pub.settings.get("time_limit_s")
     reserve = pub.settings.get("recall_reserve_s")
+    end = m.since if m.state == MissionState.COMPLETE else pub.t
     return {"state": m.state.value, "since_s": _r(pub.t - m.since, 1), "reason": m.reason,
-            "elapsed_s": _r(pub.t - m.start_t, 1) if m.start_t is not None else None,
+            "elapsed_s": _r(end - m.start_t, 1) if m.start_t is not None else None,
             "time_limit_s": limit, "recall_at_s": limit - reserve if limit is not None and reserve is not None else None,
             "countdown_s": _r(max(0.0, m.countdown_end - pub.t), 1) if m.countdown_end is not None else None,
             "settings_locked": pub.settings_locked, "session_dir": pub.session_dir,
@@ -139,9 +141,27 @@ def plan_section(pub: PublishedState) -> dict:
     return out
 
 
+def pad_section(pub: PublishedState) -> dict:
+    if not pub.deconf:
+        return {"holder": None, "holder_kind": None, "queue": []}
+    pad = pub.deconf.pad
+    return {"holder": pad.holder, "holder_kind": pad.holder_kind,
+            "queue": [{"drone": drone, "kind": kind, "wait_s": _r(max(0, pub.t - requested), 1)}
+                      for drone, kind, requested in pad.queue]}
+
+
+def conflict_section(pub: PublishedState) -> dict:
+    active = [{"a": c.a, "b": c.b, "horiz_m": _r(c.horiz_m, 2), "vert_m": _r(c.vert_m, 2),
+               "yielder": c.yielder} for c in pub.deconf.conflicts] if pub.deconf else []
+    recent = [dict(e) for e in pub.events if e.get("source") == "deconfliction"
+              and e.get("data", {}).get("kind") in ("conflict", "conflict_end")]
+    return {"active": active, "recent": recent}
+
+
 def progress_section(pub: PublishedState, cfg) -> dict:
     return {"coverage_pct": 0, "survey_progress_pct": 0, "found": 0, "confirmed": 0, "delivered": 0,
-            "kits_left": sum(d.kit_capacity for d in cfg.drones), "complete": False, "unaccounted": []}
+            "kits_left": sum(d.kit_capacity for d in cfg.drones), "complete": pub.mission.state == MissionState.COMPLETE,
+            "unaccounted": list(pub.progress.get("unaccounted", ()))}
 
 
 def reports_section(pub: PublishedState) -> dict:
@@ -163,6 +183,9 @@ def build(pub: PublishedState, cfg, videos: dict | None = None) -> dict[str, Any
     drones = [drone_section(d, pub, videos) for d in cfg.drones]
     # fleet-level banner: one line per drone whose link is not OK (details stay on the drone card)
     warnings = [f"{d['name']}: link {d['link']['status']}" for d in drones if d["link"]["stale"]]
+    if pub.deconf:
+        warnings.extend(pub.deconf.warnings)
+    warnings.extend(f"{did}: unaccounted for" for did in pub.progress.get("unaccounted", ()))
     return {
         "schema": SCHEMA, "t": _r(pub.t, 3), "wall": pub.wall,
         "mission": mission_section(pub),
@@ -171,8 +194,8 @@ def build(pub: PublishedState, cfg, videos: dict | None = None) -> dict[str, Any
         "diagnostics": {**summary(pub.checklists), "placement": pub.placement},
         "survivors": [],
         "deliveries": list(pub.deliveries),
-        "pad": {"holder": None, "holder_kind": None, "queue": []},
-        "conflicts": {"active": [], "recent": []},
+        "pad": pad_section(pub),
+        "conflicts": conflict_section(pub),
         "progress": progress_section(pub, cfg),
         "reports": reports_section(pub),
         "operator_log": operator_log_section(pub),
