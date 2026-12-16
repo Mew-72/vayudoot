@@ -177,3 +177,15 @@ def test_settings_without_store_503():
             return PublishedState()
     app = create_app(AppContext(cfg=CFG, orchestrator=O()))
     assert app.test_client().get("/api/settings").status_code == 503
+
+
+def test_load_event_belongs_to_new_session(env):
+    client, orch = env
+    assert upload(client, "bowtie.geojson").status_code == 400
+    assert orch.session is None
+    assert upload(client, "square.kml").status_code == 200
+    session = orch.session
+    assert any(e["message"].startswith("IDLE -> LOADED") for e in session.recent_events())
+    assert upload(client, "square.csv").status_code == 200
+    assert orch.session is session
+    assert any(e["message"].startswith("LOADED -> LOADED") for e in session.recent_events())

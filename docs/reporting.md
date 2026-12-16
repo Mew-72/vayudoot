@@ -15,6 +15,8 @@ History scans direct subdirectories for recognized records or a `session_` name,
 
 ## Reading the results
 
+* Each preflight snapshot expands into per-drone checks in the HTML report. The CSV retains one event per snapshot with the original nested data and operation ID. A failed snapshot counts once in the alert total.
+* Older sessions can lack an initial state transition. A successful load in the operator log establishes LOADED, but only a RUNNING transition or explicit start metadata establishes a start. A stray load event after COMPLETE belongs to the next session and does not reopen the completed report.
 * Start and end come from explicit metadata or recorded mission transitions into RUNNING and a terminal state. Duration uses recorded elapsed seconds or the difference between these timestamps. First and last record describe the observed log window. A final RUNNING state means that was the last known state. An abrupt end does not prove completion.
 * Missing values appear as **Unavailable** or JSON `null`. An empty, readable survivor or delivery list counts as zero. An entirely corrupt list has unknown size. A partially recovered list counts readable records only. The record quality section and `issues` in the summary identify skipped lines and missing images.
 * Fleet battery figures are the first, lowest and last valid samples from 0 to 100 percent. The unknown sentinel -1 is ignored. Coverage is displayed only when recorded. Delivery totals include attempts of every status.

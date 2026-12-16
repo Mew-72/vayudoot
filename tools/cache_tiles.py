@@ -156,7 +156,7 @@ def cache(bbox, zmin: int, zmax: int, *, source_name: str, url: str, ext: str, a
     for z in range(zmin, zmax + 1):
         for x, y in tiles_for_bbox(*bbox, z):
             dst = out / str(z) / str(x) / f"{y}.{ext}"
-            if dst.is_file():
+            if dst.is_file() and dst.stat().st_size > 0:
                 stats["skipped"] += 1
                 continue
             if last_t is not None and min_gap:
@@ -172,6 +172,12 @@ def cache(bbox, zmin: int, zmax: int, *, source_name: str, url: str, ext: str, a
                 continue
             if data is None:
                 stats["missing"] += 1
+                continue
+            # A captive portal or provider error can return HTML with HTTP 200.
+            signature = b"\xff\xd8" if ext == "jpg" else b"\x89PNG\r\n\x1a\n"
+            if not data.startswith(signature):
+                stats["failed"] += 1
+                log(f"FAILED z{z} {x}/{y}: expected a {ext} image")
                 continue
             write_atomic(dst, data)
             stats["fetched"] += 1

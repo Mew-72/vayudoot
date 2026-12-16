@@ -68,7 +68,7 @@ def find_tile(tiles_dir, z: int, x: int, y: int) -> str | None:
     base = Path(tiles_dir) / str(z) / str(x)
     for ext in ("jpg", "png"):
         p = base / f"{y}.{ext}"
-        if p.is_file():
+        if p.is_file() and p.stat().st_size > 0:
             return str(p)
     return None
 
@@ -98,6 +98,24 @@ def grid_png() -> bytes:
             + _png_chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + _png_chunk(b"IEND", b""))
 
 
+def _tile_index(name: str, zoom: int) -> bool:
+    """Only accept canonical decimal names that find_tile can address."""
+    return (0 < len(name) <= len(str((1 << zoom) - 1)) and name.isascii()
+            and name.isdecimal() and str(int(name)) == name and int(name) < 1 << zoom)
+
+
+def _has_tile(directory: Path, zoom: int) -> bool:
+    """Stop at the first addressable XYZ file, ignoring partial downloads."""
+    for column in directory.iterdir():
+        if not _tile_index(column.name, zoom) or not column.is_dir():
+            continue
+        for tile in column.iterdir():
+            if (tile.suffix in (".jpg", ".png") and _tile_index(tile.stem, zoom)
+                    and tile.is_file() and tile.stat().st_size):
+                return True
+    return False
+
+
 def tile_info(tiles_dir) -> dict:
     """What the UI needs: source name, attribution and the zoom levels present on disk."""
     d = Path(tiles_dir)
@@ -105,11 +123,13 @@ def tile_info(tiles_dir) -> dict:
     src = d / "source.json"
     if src.is_file():
         try:
-            meta = json.loads(src.read_text(encoding="utf-8"))
+            data = json.loads(src.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                meta = data
         except (OSError, ValueError):
             meta = {}
-    zooms = sorted(int(p.name) for p in d.iterdir() if p.is_dir() and p.name.isdigit()) if d.is_dir() else []
-    zooms = [z for z in zooms if 0 <= z <= MAX_ZOOM]
+    zooms = [z for z in range(MAX_ZOOM + 1)
+             if (d / str(z)).is_dir() and _has_tile(d / str(z), z)]
     return {"cached": bool(zooms), "source": meta.get("source"),
             "attribution": meta.get("attribution") or ("" if zooms else "no cached imagery: grid only"),
             "zooms": zooms, "min_zoom": zooms[0] if zooms else None, "max_zoom": zooms[-1] if zooms else None,

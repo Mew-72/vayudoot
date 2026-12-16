@@ -152,3 +152,16 @@ def test_boundary_points_formats(tmp_path):
     s, w, n, e = cache_tiles.bbox_of([(-35.1, 149.1), (-35.2, 149.2)], 111.32)
     assert s == pytest.approx(-35.201) and n == pytest.approx(-35.099)
     assert w < 149.1 and e > 149.2
+
+
+def test_invalid_http_success_does_not_poison_cache(tmp_path):
+    stats = _cache(tmp_path, lambda *a, **kw: FakeResp(b"<html>sign in</html>"))
+    assert stats["failed"] == stats["total"] > 0
+    assert not tiles.tile_info(tmp_path)["cached"]
+    x, y = next(tiles.tiles_for_bbox(*FIELD, 15))
+    empty = tmp_path / "15" / str(x) / f"{y}.jpg"
+    empty.parent.mkdir(parents=True, exist_ok=True)
+    empty.touch()
+    stats = _cache(tmp_path, Opener())
+    assert stats["fetched"] == stats["total"]
+    assert empty.read_bytes().startswith(b"\xff\xd8")

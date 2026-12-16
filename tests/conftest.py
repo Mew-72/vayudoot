@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import dataclasses
 from contextlib import ExitStack
+import shutil
 import socket
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -90,6 +92,32 @@ def home_for(i: int):
     import math
     lat, lon = BASE_HOME
     return lat, lon + i * 1.2 / (111320.0 * math.cos(math.radians(lat)))
+
+
+@pytest.fixture
+def chromium_browser():
+    """Optional, isolated browser. An explicit binary takes precedence over Playwright and PATH."""
+    pw = pytest.importorskip("playwright.sync_api")
+    with pw.sync_playwright() as driver:
+        path = os.environ.get("CHROMIUM_EXECUTABLE")
+        try:
+            browser = driver.chromium.launch(executable_path=path)
+        except pw.Error as error:
+            if path or "Executable doesn't exist" not in str(error):
+                raise
+            # A distro launcher can remain on PATH after the binary has been removed.
+            for name in ("chromium", "google-chrome"):
+                candidate = shutil.which(name)
+                if not candidate:
+                    continue
+                probe = subprocess.run([candidate, "--version"], capture_output=True, timeout=10)
+                if probe.returncode == 0:
+                    browser = driver.chromium.launch(executable_path=candidate)
+                    break
+            else:
+                pytest.skip("No Chromium available. Run python -m playwright install chromium")
+        with browser:
+            yield browser
 
 
 @pytest.fixture

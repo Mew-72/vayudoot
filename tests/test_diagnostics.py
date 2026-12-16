@@ -158,64 +158,131 @@ def test_udp_fleet(fleet, tmp_path):
             o.session.close()
 
 
-@pytest.mark.e2e
-def test_dashboard_browser(orch):
-    """Optional offline browser regression with Playwright and system Chromium."""
-    import shutil
+@pytest.fixture
+def dashboard(orch, chromium_browser, tmp_path):
+    """Run the real Flask app against in-memory readings and an empty local tile cache."""
     import threading
-
     from werkzeug.serving import make_server
 
-    pw = pytest.importorskip("playwright.sync_api")
-    chromium = shutil.which("chromium") or shutil.which("google-chrome")
-    if not chromium:
-        pytest.skip("system Chromium unavailable")
-    ctx = AppContext(CFG, orch, store=orch.store)
+    ctx = AppContext(CFG, orch, store=orch.store, tiles_dir=tmp_path / "tiles")
     server = make_server("127.0.0.1", 0, create_app(ctx), threaded=True)
     ctx.cfg = replace(CFG, gcs=replace(CFG.gcs, port=server.server_port))
+    origin = f"http://127.0.0.1:{server.server_port}/"
+    errors = []
+
+    def local_only(route):
+        if route.request.url.startswith(origin):
+            route.continue_()
+        else:
+            errors.append(f"External request: {route.request.url}")
+            route.abort()
+
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    orch.start()
     try:
-        with pw.sync_playwright() as driver:
-            browser = driver.chromium.launch(executable_path=chromium)
-            page = browser.new_page()
-            errors = []
+        orch.start()
+        with chromium_browser.new_page() as page:
+            page.set_default_timeout(5000)
             page.on("pageerror", lambda error: errors.append(str(error)))
-            page.goto(f"http://127.0.0.1:{server.server_port}/")
-            status = page.locator("#diagnostic-summary strong")
-            button = page.locator("#btn-diagnostics")
-            pw.expect(status).to_have_text("PENDING")
-            pw.expect(button).to_be_disabled()
-            page.set_input_files("#file-input", MISSION)
-            button.click(timeout=5000)
-            pw.expect(status).to_have_text("PASS")
-            pw.expect(page.locator(".placement-square")).to_have_count(1)
-            page.locator("#placement").check()
-            pw.expect(page.locator("#placement-status")).to_have_text("CONFIRMED")
-            pw.expect(page.locator(".check-group")).to_have_count(3)
-            page.locator(".check-group summary").first.click()
-            pw.expect(page.locator(".check-group li")).to_have_count(25)
-            pw.expect(page.locator("#btn-start")).to_be_disabled()
-            orch.fleet.change("scout", gps_fix=2, sats=5, batt_pct=34, companion_age_s=9)
-            orch.fleet.change("deliveryB", foreign_hb_count=1)
-            pw.expect(status).to_have_text("FAIL")
-            pw.expect(page.locator(".check-group summary").last).to_contain_text("WARNING")
-            page.route("**" + URL, lambda r: r.fulfill(status=503, json={"error": "Unavailable"}))
-            button.click()
-            pw.expect(page.locator("#diagnostic-error")).to_contain_text("503")
-            page.unroute("**" + URL)
-            button.click()
-            pw.expect(page.locator("#diagnostic-error")).to_be_empty()
-            page.set_input_files("#file-input", [])
-            page.set_input_files("#file-input", MISSION)
-            pw.expect(status).to_have_text("PENDING")
-            assert not errors
-            browser.close()
+            page.route("**/*", local_only)
+            page.goto(origin)
+            yield page
+        assert not errors
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+@pytest.mark.e2e
+def test_dashboard_browser(orch, dashboard):
+    from playwright.sync_api import expect
+
+    page = dashboard
+    status = page.locator("#diagnostic-summary strong")
+    button = page.locator("#btn-diagnostics")
+    expect(status).to_have_text("PENDING")
+    expect(button).to_be_disabled()
+    page.set_input_files("#file-input", MISSION)
+    button.click(timeout=5000)
+    expect(status).to_have_text("PASS")
+    expect(page.locator(".placement-square")).to_have_count(1)
+    page.locator("#placement").check()
+    expect(page.locator("#placement-status")).to_have_text("CONFIRMED")
+    expect(page.locator(".check-group")).to_have_count(3)
+    page.locator(".check-group summary").first.click()
+    expect(page.locator(".check-group li")).to_have_count(25)
+    expect(page.locator("#btn-start")).to_be_disabled()
+    orch.fleet.change("scout", gps_fix=2, sats=5, batt_pct=34, companion_age_s=9)
+    orch.fleet.change("deliveryB", foreign_hb_count=1)
+    expect(status).to_have_text("FAIL")
+    expect(page.locator(".check-group summary").last).to_contain_text("WARNING")
+    page.route("**" + URL, lambda r: r.fulfill(status=503, json={"error": "Unavailable"}))
+    button.click()
+    expect(page.locator("#diagnostic-error")).to_contain_text("503")
+    page.unroute("**" + URL)
+    button.click()
+    expect(page.locator("#diagnostic-error")).to_be_empty()
+    page.set_input_files("#file-input", [])
+    page.set_input_files("#file-input", MISSION)
+    expect(status).to_have_text("PENDING")
+
+
+@pytest.mark.e2e
+def test_dashboard_upload_settings_and_recovery(dashboard):
+    from playwright.sync_api import expect
+
+    page = dashboard
+    diagnostics = page.locator("#diagnostic-summary strong")
+    refresh = page.locator("#btn-diagnostics")
+    expect(page.locator("#gcs-link")).to_have_text("GCS connected")
+    expect(page.locator("#fleet article")).to_have_count(3)
+
+    def upload(path):
+        with page.expect_file_chooser() as picker:
+            page.get_by_role("button", name="Load mission").click()
+        picker.value.set_files(path)
+
+    upload(MISSION.with_name("bowtie.geojson"))
+    expect(page.locator("#op-status")).to_contain_text("SELF_INTERSECTING")
+    expect(page.locator("#mission-state")).to_have_text("IDLE")
+    expect(refresh).to_be_disabled()
+
+    upload(MISSION)
+    expect(page.locator("#mission-state")).to_have_text("LOADED")
+    expect(page.locator("#mission-file")).to_have_text(MISSION.name)
+    expect(page.locator("#plan-summary")).to_contain_text("0.65 ha")
+    refresh.click()
+    expect(diagnostics).to_have_text("PASS")
+
+    # A rejected edit must leave the previous readings valid.
+    minimum = page.locator("#set-min_gps_sats")
+    apply = page.get_by_role("button", name="Apply settings")
+    minimum.fill("200")
+    apply.click()
+    expect(minimum).to_have_attribute("aria-invalid", "true")
+    expect(diagnostics).to_have_text("PASS")
+
+    # The simulated fleet reports 18 satellites per vehicle.
+    minimum.fill("20")
+    apply.click()
+    expect(page.locator("#op-status")).to_have_text("Settings applied")
+    expect(diagnostics).to_have_text("PENDING")
+    expect(page.locator("#placement")).to_be_disabled()
+    refresh.click()
+    expect(diagnostics).to_have_text("FAIL")
+    expect(page.locator("#diagnostic-summary")).to_contain_text("3 failed")
+
+    # Suppress a state poll. Old diagnostics must disappear until polling recovers.
+    page.route("**/api/state", lambda route: route.fulfill(status=503, json={}))
+    expect(page.locator("#gcs-link")).to_contain_text("NOT RESPONDING")
+    expect(refresh).to_be_disabled()
+    expect(diagnostics).to_have_text("PENDING")
+    expect(page.locator("#checklists")).to_be_empty()
+    page.unroute("**/api/state")
+    expect(page.locator("#gcs-link")).to_have_text("GCS connected")
+    expect(diagnostics).to_have_text("FAIL")
+    expect(refresh).to_be_enabled()
 
 
 def test_square_placement(orch):

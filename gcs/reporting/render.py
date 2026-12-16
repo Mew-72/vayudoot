@@ -6,7 +6,7 @@ from html import escape
 from pathlib import Path
 
 from .geography import svg
-from .records import items, obj, first
+from .records import diagnostic_checks, items, obj, first
 
 NA = "Unavailable"
 
@@ -130,6 +130,25 @@ def timeline(events):
     return table(["Time (UTC)", "Level", "Source", "Message"], rows)
 
 
+def diagnostics(events):
+    rows = []
+    for event in events:
+        for drone_id, item in diagnostic_checks(event):
+            rows.append([
+                time_label(event.get("utc")),
+                text(event["data"].get("mission")),
+                text(drone_id),
+                text(first(item, "label", "id")),
+                text(item.get("status")),
+                text(item.get("detail")),
+            ])
+    if not rows:
+        return ""
+    return panel("Preflight diagnostics", table(
+        ["Time (UTC)", "Mission", "Drone", "Check", "Status", "Detail"], rows
+    ))
+
+
 def outcomes(title, stats, records):
     if stats is None:
         return panel(title, NA)
@@ -187,6 +206,7 @@ def report(s, events, alerts, geo, survivors, deliveries, photos):
             "Record quality", "".join(f'<p class="alert">{text(issue)}</p>' for issue in s["issues"])
         )
     body += panel("Warnings and errors", timeline(alerts) if s["alerts"] is not None else NA)
+    body += diagnostics(events)
     body += outcomes("Survivors", s["survivors"], survivors) + outcomes(
         "Deliveries", s["deliveries"], deliveries
     )

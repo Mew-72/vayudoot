@@ -36,6 +36,34 @@ are unnecessary. Tests use local fixtures, Flask clients, injected tile
 downloaders and loopback UDP. Keep COM250 unused for the missing-port
 test. Run serially to reduce timing and port contention.
 
+## Optional Chromium dashboard tests
+
+After installing the development dependencies, run the following commands
+from the repository root. The first two steps need network access for setup.
+
+```text
+python -m pip install playwright
+python -m playwright install chromium
+python -m pytest -q -rs -m e2e
+```
+
+To use an existing installation, omit the browser download and set
+`CHROMIUM_EXECUTABLE` to the full Chromium or Chrome executable path.
+Without that override the tests look for Playwright's Chromium first,
+then `chromium` or `google-chrome` on PATH. Check the pytest summary for
+skips if Playwright or a browser is missing.
+
+The dashboard diagnostics tests serve the app on a temporary loopback
+port with three simulated readings and block external page requests.
+They check mission upload and rejection, plan display, diagnostic results,
+placement confirmation, settings validation and recovery after a failed
+state poll. Run just these checks with
+`python -m pytest -q -rs -m e2e tests/test_diagnostics.py`.
+The separate map test uses synthetic tiles to check grid fallback,
+zoom, field fitting and partial cache coverage.
+
+The map browser test loads a sample KML and checks field framing, zoom persistence, the empty grid and partial imagery coverage. It uses a locally generated PNG and verifies the pixels of the magnified tile.
+
 ## Reproduce CI
 
 Run the syntax checks in Bash (Git Bash on Windows) with the same Python
